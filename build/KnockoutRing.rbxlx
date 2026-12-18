@@ -1,0 +1,5813 @@
+<roblox version="4">
+  <Item class="Lighting" referent="0">
+    <Properties>
+      <string name="Name">Lighting</string>
+      <Color3 name="Ambient">
+        <R>0.07</R>
+        <G>0.06</G>
+        <B>0.07</B>
+      </Color3>
+      <float name="Brightness">1.4</float>
+      <float name="ClockTime">19.5</float>
+      <float name="EnvironmentDiffuseScale">0.4</float>
+      <float name="EnvironmentSpecularScale">0.6</float>
+      <bool name="GlobalShadows">true</bool>
+      <Color3 name="OutdoorAmbient">
+        <R>0.05</R>
+        <G>0.05</G>
+        <B>0.07</B>
+      </Color3>
+      <token name="Technology">4</token>
+    </Properties>
+  </Item>
+  <Item class="Players" referent="1">
+    <Properties>
+      <string name="Name">Players</string>
+      <bool name="CharacterAutoLoads">true</bool>
+    </Properties>
+  </Item>
+  <Item class="ReplicatedStorage" referent="2">
+    <Properties>
+      <string name="Name">ReplicatedStorage</string>
+    </Properties>
+    <Item class="Folder" referent="3">
+      <Properties>
+        <string name="Name">Shared</string>
+      </Properties>
+      <Item class="ModuleScript" referent="4">
+        <Properties>
+          <string name="Name">AIBrain</string>
+          <string name="Source"><![CDATA[--!strict
+-- Bot boxing brain. Pure: takes a plain table snapshot of the fight and
+-- returns what the bot wants to do. The server applies the decision to a
+-- real Humanoid, so this stays unit-testable with Lune.
+
+local Config = require(script.Parent.Config)
+
+export type Profile = {
+	reaction: number,
+	blockChance: number,
+	dodgeChance: number,
+	aggression: number,
+	comboLove: number,
+	punish: number,
+	speed: number,
+}
+
+export type Move = "Approach" | "Retreat" | "Strafe" | "Hold"
+
+export type Decision = {
+	move: Move,
+	strafeSign: number,
+	-- Kept as string so the analyzer does not re-widen the union on return;
+	-- the server casts back to Config.AttackId at the call site.
+	attack: string?,
+	block: boolean,
+	sprint: boolean,
+	note: string,
+}
+
+export type Blackboard = {
+	now: number,
+	dt: number,
+	distance: number,
+	myStamina: number,
+	myGuard: number,
+	myHealth: number,
+	foeHealth: number,
+	foeBusyRemaining: number,
+	foeStunned: boolean,
+	foeBlocking: boolean,
+	foeAttack: string?,
+	foeAttackTimeLeft: number,
+	foeAttackSerial: number,
+	edgeDistance: number,
+	myAttackReady: boolean,
+	myDodgeReady: boolean,
+	canBlock: boolean,
+}
+
+export type Brain = {
+	profile: Profile,
+	rng: () -> number,
+	nextDecisionAt: number,
+	lastAttackSerial: number,
+	reactionToSerial: number,
+	queuedAttack: Config.AttackId?,
+	pendingDodge: number,
+	strafeSign: number,
+	strafeFlipAt: number,
+	comboLeft: number,
+	comboUntil: number,
+	lastAction: string,
+}
+
+local Brain = {}
+Brain.__index = Brain
+
+local AI = {}
+
+local ORDER: { string } = { "Jab", "Cross", "Hook", "Uppercut" }
+
+local ATTACK_RANGE: { [string]: number } = {
+	Jab = Config.attack("Jab").range * 0.92,
+	Cross = Config.attack("Cross").range * 0.92,
+	Hook = Config.attack("Hook").range * 0.92,
+	Uppercut = Config.attack("Uppercut").range * 0.92,
+}
+
+function Brain.new(profile: Profile, seed: number?): Brain
+	local s = seed or 1234567
+	local self = setmetatable({}, Brain) :: any
+	self.profile = profile
+	self.rng = function(): number
+		-- Deterministic xorshift so tests can assert on behavior.
+		s = bit32.bxor(s, s * 4)
+		s = bit32.bxor(s, math.floor(s / 2))
+		return (s % 10000) / 10000
+	end
+	self.nextDecisionAt = 0
+	self.lastAttackSerial = 0
+	self.reactionToSerial = -1
+	self.queuedAttack = nil
+	self.pendingDodge = 0
+	self.strafeSign = 1
+	self.strafeFlipAt = 0
+	self.comboLeft = 0
+	self.comboUntil = 0
+	self.lastAction = "Hold"
+	return self
+end
+
+local function affordable(stamina: number, attack: Config.AttackId): boolean
+	return stamina >= Config.attack(attack).stamina + 4
+end
+
+-- Pick the punch that fits the gap and the bot's current stamina.
+local function chooseAttack(bb: Blackboard, profile: Profile, rng: () -> number, punish: boolean): Config.AttackId?
+	local pool: { string } = {}
+
+	for i = 1, #ORDER do
+		local id: Config.AttackId = ORDER[i] :: Config.AttackId
+		local reach = ATTACK_RANGE[id]
+		if bb.distance <= reach and affordable(bb.myStamina, id) then
+			table.insert(pool, id)
+		end
+	end
+
+	if #pool == 0 then
+		return nil
+	end
+
+	if punish then
+		-- Heaviest punch that fits, respecting the punish skill dial.
+		for i = #pool, 1, -1 do
+			if rng() <= profile.punish then
+				return pool[i] :: Config.AttackId
+			end
+		end
+		return pool[#pool] :: Config.AttackId
+	end
+
+	-- Mix light and heavy: weight toward the cheap punches.
+	local roll = rng()
+	if roll < 0.45 and affordable(bb.myStamina, "Jab") and bb.distance <= ATTACK_RANGE.Jab then
+		return "Jab" :: Config.AttackId
+	elseif roll < 0.72 and affordable(bb.myStamina, "Cross") and bb.distance <= ATTACK_RANGE.Cross then
+		return "Cross" :: Config.AttackId
+	elseif roll < 0.9 and affordable(bb.myStamina, "Hook") and bb.distance <= ATTACK_RANGE.Hook then
+		return "Hook" :: Config.AttackId
+	elseif affordable(bb.myStamina, "Uppercut") and bb.distance <= ATTACK_RANGE.Uppercut then
+		return "Uppercut" :: Config.AttackId
+	end
+	return pool[#pool] :: Config.AttackId
+end
+
+function Brain.think(self: Brain, bb: Blackboard): Decision
+	local profile = self.profile
+	local now = bb.now
+	local decision: Decision = {
+		move = "Hold",
+		strafeSign = self.strafeSign,
+		attack = nil,
+		block = false,
+		sprint = false,
+		note = "hold",
+	}
+
+	if now >= self.strafeFlipAt then
+		self.strafeSign = if self.rng() < 0.5 then 1 else -1
+		self.strafeFlipAt = now + 1.2 + self.rng() * 1.4
+	end
+	decision.strafeSign = self.strafeSign
+
+	-- 1. React to a new incoming punch. Reaction is applied by delaying the
+	-- defensive response instead of teleport-blocking on the same frame.
+	local incoming = bb.foeAttack ~= nil and bb.foeAttackTimeLeft > 0
+	if incoming and bb.foeAttackSerial ~= self.lastAttackSerial then
+		self.lastAttackSerial = bb.foeAttackSerial
+		self.reactionToSerial = now + profile.reaction + self.rng() * 0.06
+		local roll = self.rng()
+		if roll < profile.dodgeChance and bb.myDodgeReady and bb.myStamina >= Config.Match.dodgeStamina then
+			self.pendingDodge = self.reactionToSerial
+		elseif roll < profile.dodgeChance + profile.blockChance and bb.canBlock then
+			self.queuedAttack = nil
+			self.comboLeft = 0
+			self.reactionToSerial = now + profile.reaction
+		end
+	end
+
+	local reacting = incoming and self.reactionToSerial >= 0 and now >= self.reactionToSerial
+	if reacting then
+		if now >= self.pendingDodge then
+			self.pendingDodge = 0
+			decision.move = "Strafe"
+			decision.attack = nil
+			decision.block = false
+			decision.note = "dodge"
+			return decision
+		end
+		if self.pendingDodge > 0 then
+			decision.move = "Retreat"
+			decision.note = "winding up dodge"
+			return decision
+		end
+		-- Attack will land soon: hold guard, back off slightly.
+		decision.block = true
+		decision.move = "Retreat"
+		decision.note = "guard up"
+		if bb.distance > Config.attack("Uppercut").range + 3 then
+			decision.move = "Hold"
+		end
+		return decision
+	end
+
+	-- 2. Do not walk into a punch: stop just outside their reach while their
+	-- attack is unresolved.
+	if incoming and bb.foeAttackTimeLeft > 0 and bb.distance < 5 and self.rng() < 0.5 then
+		decision.move = "Retreat"
+		decision.note = "respect the swing"
+		return decision
+	end
+
+	-- 3. Queue a combo continuation without waiting another full reaction.
+	if self.comboLeft > 0 and now < self.comboUntil and bb.myAttackReady and bb.distance < 4.2 then
+		local followUp = chooseAttack(bb, profile, self.rng, false) :: Config.AttackId?
+		if followUp then
+			self.comboLeft -= 1
+			self.comboUntil = now + 0.55
+			decision.attack = followUp
+			decision.move = if bb.distance > ATTACK_RANGE[followUp] then "Approach" else "Hold"
+			decision.note = "combo"
+			return decision
+		end
+		self.comboLeft = 0
+	end
+
+	if now < self.nextDecisionAt then
+		decision.move = if bb.distance > 4.6 then "Approach" else "Strafe"
+		decision.strafeSign = self.strafeSign
+		return decision
+	end
+	self.nextDecisionAt = now + profile.reaction
+
+	-- 4. Punish a whiffed punch, a stun or a guard break.
+	local punishWindow = bb.foeStunned or (bb.foeBusyRemaining > 0.16 and bb.foeBusyRemaining < 0.5)
+	if punishWindow and bb.distance < 5 and bb.myAttackReady and self.rng() < 0.55 + profile.punish * 0.45 then
+		local pick = chooseAttack(bb, profile, self.rng, true) :: Config.AttackId?
+		if pick then
+			decision.attack = pick
+			decision.move = if bb.distance > ATTACK_RANGE[pick] then "Approach" else "Hold"
+			decision.note = "punish"
+			if self.rng() < profile.comboLove then
+				self.comboLeft = 1 + math.floor(self.rng() * 2)
+				self.comboUntil = now + 1.1
+			end
+			return decision
+		end
+	end
+
+	-- 5. Keep the guard honest when the other corner is swinging freely.
+	if bb.foeBlocking and bb.distance < 4.5 and self.rng() < 0.4 then
+		decision.attack = chooseAttack(bb, profile, self.rng, false)
+		decision.note = "break the shell"
+		if decision.attack == nil then
+			decision.move = "Strafe"
+		end
+		return decision
+	end
+
+	-- 6. Out of range: close the distance, cut the ring off at the edge.
+	if bb.distance > 4.4 then
+		decision.move = "Approach"
+		decision.sprint = bb.distance > 8 and bb.myStamina > 30
+		decision.note = "close in"
+		if bb.edgeDistance < 3.5 then
+			decision.move = "Strafe"
+			decision.note = "circle off the ropes"
+		end
+		return decision
+	end
+
+	-- 7. In range: swing at a rate driven by aggression and stamina.
+	local staminaFloor = if bb.myHealth < 34 then 45 else 18
+	if bb.myStamina > staminaFloor and self.rng() < profile.aggression then
+		local pick = chooseAttack(bb, profile, self.rng, false) :: Config.AttackId?
+		if pick then
+			decision.attack = pick
+			decision.note = "work the body"
+			if self.rng() < profile.comboLove * 0.7 then
+				self.comboLeft = 1
+				self.comboUntil = now + 0.9
+			end
+			return decision
+		end
+	end
+
+	if bb.myStamina < staminaFloor then
+		decision.move = "Retreat"
+		decision.block = bb.canBlock
+		decision.note = "catch breath"
+		return decision
+	end
+
+	decision.move = "Strafe"
+	decision.note = "reset angle"
+	return decision
+end
+
+-- Public surface. `new` and `think` are the only entry points the server
+-- needs; the Brain type itself stays internal. Assigned after the functions
+-- exist so the table is never populated with nils.
+AI.new = Brain.new
+AI.think = Brain.think
+AI.Brain = Brain
+
+return AI
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="5">
+        <Properties>
+          <string name="Name">AnimationLibrary</string>
+          <string name="Source"><![CDATA[--!strict
+-- Poses for the boxers, expressed as rotations in torso space.
+--
+-- Every value is a CFrame rotation applied around a joint pivot. The Poser
+-- composes these on top of the rest pose, so a "pose" is a sparse map of
+-- joint name -> extra rotation. Angles are radians.
+--
+-- Conventions (torso-local, fighter facing -Z):
+--   * Possible X rotation swings a hanging limb forward (toward -Z)
+--   * Positive Z rotation swings a hanging limb toward +X (fighter's right)
+--   * Y rotation twists around the spine
+
+export type Pose = { [string]: CFrame }
+
+local AnimationLibrary = {}
+
+local function r(x: number, y: number, z: number): CFrame
+	return CFrame.Angles(x, y, z)
+end
+
+local function lerp(a: number, b: number, t: number): number
+	return a + (b - a) * t
+end
+
+local function clamp01(t: number): number
+	return if t < 0 then 0 elseif t > 1 then 1 else t
+end
+
+local function smooth(t: number): number
+	local c = clamp01(t)
+	return c * c * (3 - 2 * c)
+end
+
+local function easeOut(t: number): number
+	local c = clamp01(t)
+	return 1 - (1 - c) * (1 - c) * (1 - c)
+end
+
+AnimationLibrary.easeOut = easeOut
+AnimationLibrary.smooth = smooth
+
+-- Shared fighting stance: lead (left) foot forward, both fists up by the jaw,
+-- knees soft, torso bladed. This is the pose every other pose is built on.
+local STANCE: Pose = {
+	RootJoint = r(0, 0, 0) * CFrame.new(0, -0.12, 0),
+	Waist = r(-0.04, -0.34, 0),
+	Neck = r(-0.06, 0.24, 0),
+	LeftShoulder = r(0.72, 0.28, -0.22),
+	LeftElbow = r(2.02, 0, 0),
+	LeftWrist = r(-0.18, 0.1, 0.1),
+	RightShoulder = r(0.5, -0.2, 0.16),
+	RightElbow = r(2.34, 0, 0),
+	RightWrist = r(-0.2, -0.1, -0.1),
+	LeftHip = r(0.14, 0, -0.06),
+	LeftKnee = r(0.3, 0, 0),
+	LeftAnkle = r(-0.2, 0, 0),
+	RightHip = r(-0.16, 0, 0.1),
+	RightKnee = r(0.42, 0, 0),
+	RightAnkle = r(-0.16, 0, 0),
+}
+
+function AnimationLibrary.stance(): Pose
+	local pose: Pose = {}
+	for joint, cf in STANCE do
+		pose[joint] = cf
+	end
+	return pose
+end
+
+-- Idle life: a small rhythmic bob plus a shoulder roll. Kept subtle so the
+-- guard does not detach from the jaw.
+function AnimationLibrary.idle(t: number, intensity: number?): Pose
+	local k = intensity or 1
+	local bob = math.sin(t * 5.2) * 0.035 * k
+	local sway = math.sin(t * 2.1) * 0.03 * k
+	local breath = math.sin(t * 3.6) * 0.05 * k
+	return {
+		RootJoint = CFrame.new(sway * 0.4, bob, 0),
+		Waist = r(0, sway, 0),
+		Neck = r(-bob * 0.6, -sway * 0.5, 0),
+		LeftShoulder = r(breath * 0.25, 0, 0),
+		RightShoulder = r(breath * 0.2, 0, 0),
+		LeftElbow = r(breath * 0.3, 0, 0),
+		RightElbow = r(breath * 0.3, 0, 0),
+	}
+end
+
+-- Tight guard: elbows in, forearms vertical in front of the face.
+function AnimationLibrary.guard(): Pose
+	return {
+		LeftShoulder = r(0.62, 0.34, -0.1),
+		LeftElbow = r(0.28, 0, 0),
+		RightShoulder = r(0.6, -0.24, 0.08),
+		RightElbow = r(0.3, 0, 0),
+		Waist = r(-0.1, 0, 0),
+		Neck = r(-0.14, 0, 0),
+		RootJoint = CFrame.new(0, -0.08, 0),
+		LeftKnee = r(0.12, 0, 0),
+		RightKnee = r(0.16, 0, 0),
+	}
+end
+
+type Curve = { windup: number, active: number, recovery: number }
+
+local function punchCurve(phase: number, curve: Curve): number
+	local total = curve.windup + curve.active + curve.recovery
+	local t = phase * total
+	if t < curve.windup then
+		-- Short coil backwards.
+		return -0.22 * smooth(t / math.max(curve.windup, 0.001))
+	end
+	t -= curve.windup
+	if t < curve.active then
+		return lerp(-0.22, 1, easeOut(t / math.max(curve.active, 0.001)))
+	end
+	t -= curve.active
+	return lerp(1, 0, smooth(t / math.max(curve.recovery, 0.001)))
+end
+
+local function sideScale(side: "Left" | "Right"): number
+	return if side == "Left" then -1 else 1
+end
+
+-- Jab: the lead hand, straight out and back. Minimal shoulder turn.
+function AnimationLibrary.jab(phase: number): Pose
+	local e = punchCurve(phase, { windup = 0.18, active = 0.14, recovery = 0.68 })
+	return {
+		LeftShoulder = r(0.95 * e, 0.35 * e, -0.12 * e),
+		LeftElbow = r(-1.78 * e, 0, 0),
+		LeftWrist = r(0.16 * e, 0, 0),
+		Waist = r(0, 0.16 * math.max(e, 0), 0),
+		Neck = r(0, 0.1 * math.max(e, 0), 0),
+	}
+end
+
+-- Cross: rear hand with a real hip/torso rotation behind it.
+function AnimationLibrary.cross(phase: number): Pose
+	local e = punchCurve(phase, { windup = 0.2, active = 0.14, recovery = 0.66 })
+	return {
+		RightShoulder = r(1.12 * e, -0.5 * e, 0.18 * e),
+		RightElbow = r(-2.06 * e, 0, 0),
+		RightWrist = r(0.2 * e, 0, 0),
+		Waist = r(0.04 * e, 0.62 * math.max(e, 0), 0),
+		Neck = r(0, -0.3 * math.max(e, 0), 0),
+		RootJoint = CFrame.new(0, -0.05 * math.max(e, 0), 0),
+		RightHip = r(0.24 * e, 0, 0),
+	}
+end
+
+-- Hook: elbow stays folded at roughly 90 degrees and the punch travels on a
+-- horizontal arc driven by the torso.
+function AnimationLibrary.hook(phase: number, side: "Left" | "Right"?): Pose
+	local e = punchCurve(phase, { windup = 0.24, active = 0.16, recovery = 0.6 })
+	local dir = sideScale(side or "Left")
+	local pose: Pose = {
+		Waist = r(0, -0.5 * dir * math.max(e, 0), 0),
+		Neck = r(0, 0.2 * dir * math.max(e, 0), 0),
+		RootJoint = CFrame.new(0.06 * dir * math.max(e, 0), 0, 0),
+	}
+	if dir < 0 then
+		pose.LeftShoulder = r(0.55 * e, 0.8 * e, -0.85 * e)
+		pose.LeftElbow = r(-0.85 * e, 0.2 * e, 0)
+		pose.LeftWrist = r(0, 0, 0.2 * e)
+	else
+		pose.RightShoulder = r(0.62 * e, -0.72 * e, 0.9 * e)
+		pose.RightElbow = r(-0.9 * e, -0.2 * e, 0)
+		pose.RightWrist = r(0, 0, -0.2 * e)
+	end
+	return pose
+end
+
+-- Uppercut: dip, then drive up through the middle with the legs.
+function AnimationLibrary.uppercut(phase: number, side: "Left" | "Right"?): Pose
+	local e = punchCurve(phase, { windup = 0.3, active = 0.14, recovery = 0.56 })
+	local dir = sideScale(side or "Right")
+	local dip = math.max(0, -e) / 0.22
+	local drive = math.max(e, 0)
+	local pose: Pose = {
+		Waist = r(0.1 * drive, -0.36 * dir * drive, 0),
+		Neck = r(-0.24 * drive, 0.14 * dir * drive, 0),
+		RootJoint = CFrame.new(0, -0.24 * dip + 0.1 * drive, 0),
+		LeftKnee = r(0.28 * dip, 0, 0),
+		RightKnee = r(0.32 * dip, 0, 0),
+	}
+	if dir < 0 then
+		pose.LeftShoulder = r(-0.35 * dip + 1.5 * drive, 0.1 * drive, 0)
+		pose.LeftElbow = r(0.2 * dip - 1.15 * drive, 0, 0)
+	else
+		pose.RightShoulder = r(-0.35 * dip + 1.55 * drive, -0.1 * drive, 0)
+		pose.RightElbow = r(0.2 * dip - 1.25 * drive, 0, 0)
+	end
+	return pose
+end
+
+-- Blocking: forearms crossed high, shoulders hunched, chin tucked.
+function AnimationLibrary.block(): Pose
+	return {
+		LeftShoulder = r(0.28, 0.6, 0.18),
+		LeftElbow = r(0.55, 0, 0),
+		LeftWrist = r(-0.2, 0, 0),
+		RightShoulder = r(0.24, -0.62, -0.18),
+		RightElbow = r(0.6, 0, 0),
+		RightWrist = r(-0.2, 0, 0),
+		Waist = r(-0.16, 0.1, 0),
+		Neck = r(-0.22, 0, 0),
+		RootJoint = CFrame.new(0, -0.16, 0),
+		LeftKnee = r(0.2, 0, 0),
+		RightKnee = r(0.24, 0, 0),
+	}
+end
+
+-- Dodge: an angled slip off the center line, then back.
+function AnimationLibrary.dodge(phase: number, dir: number): Pose
+	local out = math.sin(clamp01(phase) * math.pi)
+	local lean = 0.5 * out * dir
+	return {
+		Waist = r(0.1 * out, lean * 0.5, lean),
+		Neck = r(-0.1 * out, -lean * 0.4, -lean * 0.4),
+		RootJoint = CFrame.new(0.35 * lean, -0.32 * out, 0.18 * out),
+		LeftHip = r(0, 0, -0.2 * out * dir),
+		RightHip = r(0, 0, -0.15 * out * dir),
+		LeftKnee = r(0.4 * out, 0, 0),
+		RightKnee = r(0.45 * out, 0, 0),
+		LeftShoulder = r(-0.1 * out, 0, 0),
+		RightShoulder = r(-0.12 * out, 0, 0),
+	}
+end
+
+-- Taking a hit: head snaps, torso folds, guard drops for a beat.
+function AnimationLibrary.hit(phase: number, severity: number): Pose
+	local out = math.sin(clamp01(phase) * math.pi) * severity
+	return {
+		Waist = r(-0.45 * out, 0.2 * out, 0.1 * out),
+		Neck = r(-0.6 * out, 0, 0.18 * out),
+		RootJoint = CFrame.new(0, -0.1 * out, 0.16 * out),
+		LeftShoulder = r(-0.4 * out, 0, 0),
+		RightShoulder = r(-0.5 * out, 0, 0),
+		LeftElbow = r(-0.3 * out, 0, 0),
+		RightElbow = r(-0.35 * out, 0, 0),
+		LeftKnee = r(0.15 * out, 0, 0),
+		RightKnee = r(0.2 * out, 0, 0),
+	}
+end
+
+-- Knockout: legs give out, body topples backwards over the heels.
+function AnimationLibrary.ko(phase: number, dir: number): Pose
+	local fall = smooth(phase)
+	return {
+		RootJoint = CFrame.new(0, -1.55 * fall, 0.6 * fall) * r(-1.42 * fall, 0.2 * fall * dir, 0.1 * fall * dir),
+		Waist = r(0.25 * fall, 0, 0),
+		Neck = r(-0.3 + 0.4 * fall, 0, 0),
+		LeftShoulder = r(0.9 * fall, 0.3 * fall, -0.5 * fall),
+		RightShoulder = r(0.85 * fall, -0.3 * fall, 0.5 * fall),
+		LeftElbow = r(-0.6 * fall, 0, 0),
+		RightElbow = r(-0.55 * fall, 0, 0),
+		LeftHip = r(1.1 * fall, 0, -0.1 * fall),
+		RightHip = r(1.05 * fall, 0, 0.1 * fall),
+		LeftKnee = r(-0.9 * fall, 0, 0),
+		RightKnee = r(-0.85 * fall, 0, 0),
+	}
+end
+
+-- Victory: both gloves to the sky, chest open.
+function AnimationLibrary.victory(phase: number): Pose
+	local raise = smooth(phase)
+	local bounce = math.sin(phase * 9) * 0.06 * raise
+	return {
+		LeftShoulder = r(-2.5 * raise, 0.35 * raise, -0.3 * raise),
+		LeftElbow = r(-0.5 * raise, 0, 0),
+		RightShoulder = r(-2.55 * raise, -0.35 * raise, 0.3 * raise),
+		RightElbow = r(-0.45 * raise, 0, 0),
+		Waist = r(0.12 * raise, 0.05 * raise, 0),
+		Neck = r(0.2 * raise, 0, 0),
+		RootJoint = CFrame.new(0, -0.1 + bounce, 0),
+	}
+end
+
+-- Neutral "waiting in the lobby" pose so idle players do not stand in guard.
+function AnimationLibrary.relaxed(t: number): Pose
+	local breathe = math.sin(t * 1.7) * 0.04
+	return {
+		RootJoint = CFrame.new(0, breathe * 0.2, 0),
+		Waist = r(0, math.sin(t * 0.6) * 0.05, 0),
+		Neck = r(0.02, math.sin(t * 0.9) * 0.12, 0),
+		LeftShoulder = r(0.04, 0, -0.08 - breathe),
+		RightShoulder = r(0.04, 0, 0.08 + breathe),
+		LeftElbow = r(0.14, 0, 0),
+		RightElbow = r(0.16, 0, 0),
+		LeftHip = r(0, 0, -0.04),
+		RightHip = r(0, 0, 0.04),
+		LeftKnee = r(0.05, 0, 0),
+		RightKnee = r(0.06, 0, 0),
+	}
+end
+
+-- Walk cycle used when a boxer shuffles around the canvas.
+function AnimationLibrary.locomotion(t: number, speed: number, strafe: number): Pose
+	local k = math.clamp(speed / 15, 0, 1)
+	local phase = t * 9
+	local swing = math.sin(phase) * 0.5 * k
+	local lift = math.abs(math.cos(phase)) * 0.35 * k
+	local sway = math.sin(phase) * 0.05 * k
+	return {
+		LeftHip = r(swing + 0.05, 0, -0.05),
+		RightHip = r(-swing + 0.05, 0, 0.05),
+		LeftKnee = r(math.max(0, -swing) * 0.9, 0, 0),
+		RightKnee = r(math.max(0, swing) * 0.9, 0, 0),
+		LeftAnkle = r(-math.max(0, -swing) * 0.5, 0, 0),
+		RightAnkle = r(-math.max(0, swing) * 0.5, 0, 0),
+		RootJoint = CFrame.new(strafe * 0.05 * k, math.abs(sway) + lift * 0.04, 0),
+		Waist = r(0, -swing * 0.18, sway),
+		Neck = r(0, swing * 0.12, 0),
+		LeftShoulder = r(-swing * 0.12, 0, 0),
+		RightShoulder = r(swing * 0.12, 0, 0),
+	}
+end
+
+return AnimationLibrary
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="6">
+        <Properties>
+          <string name="Name">CombatCore</string>
+          <string name="Source"><![CDATA[--!strict
+-- Pure combat rules. No Roblox services are required, which keeps this
+-- module testable outside Studio (see tests/combat.spec.luau).
+
+local Config = require(script.Parent.Config)
+
+export type AttackDef = Config.AttackDef
+export type AttackId = Config.AttackId
+
+export type FighterState = {
+	health: number,
+	maxHealth: number,
+	stamina: number,
+	maxStamina: number,
+	guard: number,
+	maxGuard: number,
+	blocking: boolean,
+	stunnedUntil: number,
+	busyUntil: number,
+	regenBlockedUntil: number,
+	dodgeUntil: number,
+	invulnerableUntil: number,
+	dodgeReadyAt: number,
+	combo: number,
+	comboExpiresAt: number,
+	ko: boolean,
+	guardBrokenUntil: number,
+}
+
+export type AttackOutcome = {
+	damage: number,
+	guardDamage: number,
+	guardBroken: boolean,
+	blocked: boolean,
+	knockback: number,
+	lift: number,
+	stun: number,
+	combo: number,
+	ko: boolean,
+}
+
+local CombatCore = {}
+
+function CombatCore.attackDef(id: string): AttackDef
+	return Config.attack(id)
+end
+
+function CombatCore.newFighter(overrides: { [string]: any }?): FighterState
+	local match = Config.Match
+	local state: FighterState = {
+		health = match.maxHealth,
+		maxHealth = match.maxHealth,
+		stamina = match.maxStamina,
+		maxStamina = match.maxStamina,
+		guard = match.maxGuard,
+		maxGuard = match.maxGuard,
+		blocking = false,
+		stunnedUntil = 0,
+		busyUntil = 0,
+		regenBlockedUntil = 0,
+		dodgeUntil = 0,
+		invulnerableUntil = 0,
+		dodgeReadyAt = 0,
+		combo = 0,
+		comboExpiresAt = 0,
+		ko = false,
+		guardBrokenUntil = 0,
+	}
+
+	if overrides then
+		for key, value in pairs(overrides) do
+			(state :: any)[key] = value
+		end
+	end
+
+	return state
+end
+
+function CombatCore.isBusy(state: FighterState, now: number): boolean
+	return now < state.busyUntil or now < state.stunnedUntil or now < state.dodgeUntil or state.ko
+end
+
+function CombatCore.canAct(state: FighterState, now: number): boolean
+	if state.ko or now < state.stunnedUntil or now < state.dodgeUntil then
+		return false
+	end
+	return now >= state.busyUntil
+end
+
+export type BlockReason = "KO" | "Stunned" | "Dodging" | "Recovering" | "GuardBroken"
+
+function CombatCore.whyCannotAct(state: FighterState, now: number): BlockReason?
+	if state.ko then
+		return "KO"
+	end
+	if now < state.guardBrokenUntil then
+		return "GuardBroken"
+	end
+	if now < state.stunnedUntil then
+		return "Stunned"
+	end
+	if now < state.dodgeUntil then
+		return "Dodging"
+	end
+	if now < state.busyUntil then
+		return "Recovering"
+	end
+	return nil
+end
+
+-- Returns false plus a reason when the fighter cannot throw this punch.
+function CombatCore.beginAttack(state: FighterState, attack: string, now: number): (boolean, string?)
+	if not CombatCore.canAct(state, now) then
+		return false, "busy"
+	end
+	if state.blocking then
+		return false, "blocking"
+	end
+
+	local def = Config.attack(attack)
+	if state.stamina < def.stamina then
+		return false, "stamina"
+	end
+
+	state.stamina -= def.stamina
+	state.regenBlockedUntil = now + Config.Match.staminaRegenDelay + def.windup
+	local total = def.windup + def.active + def.recovery
+	state.busyUntil = now + total
+	return true, nil
+end
+
+function CombatCore.attackTotalTime(attack: string): number
+	local def = Config.attack(attack)
+	return def.windup + def.active + def.recovery
+end
+
+function CombatCore.beginBlock(state: FighterState, now: number): boolean
+	if state.ko or now < state.stunnedUntil or now < state.guardBrokenUntil then
+		return false
+	end
+	if now < state.busyUntil or now < state.dodgeUntil then
+		return false
+	end
+	state.blocking = true
+	return true
+end
+
+function CombatCore.endBlock(state: FighterState)
+	state.blocking = false
+end
+
+export type DodgeResult = "Started" | "Cooldown" | "Stamina" | "Busy"
+
+function CombatCore.beginDodge(state: FighterState, now: number): DodgeResult
+	local match = Config.Match
+	if state.ko or now < state.stunnedUntil or now < state.guardBrokenUntil then
+		return "Busy"
+	end
+	if now < state.busyUntil or now < state.dodgeUntil then
+		return "Busy"
+	end
+	if now < state.dodgeReadyAt then
+		return "Cooldown"
+	end
+	if state.stamina < match.dodgeStamina then
+		return "Stamina"
+	end
+
+	state.stamina -= match.dodgeStamina
+	state.regenBlockedUntil = now + match.staminaRegenDelay
+	state.dodgeUntil = now + match.dodgeDuration
+	state.invulnerableUntil = now + match.dodgeInvulnerable
+	state.dodgeReadyAt = now + match.dodgeDuration + match.dodgeCooldown
+	state.blocking = false
+	return "Started"
+end
+
+function CombatCore.isInvulnerable(state: FighterState, now: number): boolean
+	return now < state.invulnerableUntil
+end
+
+function CombatCore.tick(state: FighterState, now: number, dt: number)
+	local match = Config.Match
+	if state.ko then
+		return
+	end
+
+	if now > state.comboExpiresAt then
+		state.combo = 0
+	end
+
+	if state.stamina < state.maxStamina and now >= state.regenBlockedUntil and not state.blocking and now >= state.busyUntil then
+		state.stamina = math.min(state.maxStamina, state.stamina + match.staminaRegen * dt)
+	end
+
+	if state.blocking and state.guard < state.maxGuard and now >= state.guardBrokenUntil then
+		state.guard = math.min(state.maxGuard, state.guard + match.guardRegen * dt)
+	end
+
+	if not state.blocking and now >= state.guardBrokenUntil then
+		state.guard = math.min(state.maxGuard, state.guard + match.guardRegen * 0.35 * dt)
+	end
+end
+
+function CombatCore.comboMultiplier(combo: number): number
+	local match = Config.Match
+	if combo <= 1 then
+		return 1
+	end
+	return math.min(match.comboCap, 1 + match.comboStep * (combo - 1))
+end
+
+-- Called by the server when an active punch overlaps a target. Handles
+-- blocking, guard break, stun, combo scaling and KO.
+--
+-- Combo lives on the *attacker*: it counts consecutive clean connects. It used
+-- to be stored on the defender and zeroed on every hit, which meant it could
+-- never grow past one.
+function CombatCore.resolveHit(
+	attacker: FighterState,
+	defender: FighterState,
+	attack: string,
+	now: number,
+	blocking: boolean
+): AttackOutcome
+	local def = Config.attack(attack)
+	local match = Config.Match
+
+	-- Count the connect on the attacker.
+	attacker.combo = if now <= attacker.comboExpiresAt then attacker.combo + 1 else 1
+	attacker.comboExpiresAt = now + match.comboWindow
+	local multiplier = CombatCore.comboMultiplier(attacker.combo)
+
+	local damage = def.damage * multiplier
+	local guardDamage = def.guardDamage
+	local guardBroken = false
+	local blocked = blocking and now >= defender.guardBrokenUntil
+
+	if blocked then
+		damage *= 0.18
+		defender.guard -= guardDamage
+		if defender.guard <= 0 then
+			guardBroken = true
+			defender.guard = 0
+			defender.blocking = false
+			defender.stunnedUntil = now + match.guardBreakStun
+			defender.busyUntil = math.max(defender.busyUntil, defender.stunnedUntil)
+			defender.guardBrokenUntil = defender.stunnedUntil
+			-- A guard break ends the attacker's streak: the combo was cashed out.
+			attacker.combo = 0
+			attacker.comboExpiresAt = 0
+			-- Guard break hits hurt: eat a slice of chip damage.
+			damage += def.damage * 0.15
+		end
+	else
+		defender.stunnedUntil = math.max(defender.stunnedUntil, now + def.stun)
+		defender.busyUntil = math.max(defender.busyUntil, defender.stunnedUntil)
+		defender.blocking = false
+	end
+
+	defender.health = math.max(0, defender.health - damage)
+	local ko = defender.health <= 0
+	if ko then
+		defender.ko = true
+		defender.blocking = false
+		defender.stunnedUntil = math.huge
+		defender.busyUntil = math.huge
+		attacker.combo = 0
+		attacker.comboExpiresAt = 0
+	end
+
+	return {
+		damage = damage,
+		guardDamage = if blocked then guardDamage else 0,
+		guardBroken = guardBroken,
+		blocked = blocked,
+		knockback = if blocked then def.knockback * 0.35 else def.knockback,
+		lift = if blocked then 0 else def.lift,
+		stun = if blocked then 0 else def.stun,
+		combo = attacker.combo,
+		ko = ko,
+	}
+end
+
+function CombatCore.resetFighter(state: FighterState)
+	state.health = state.maxHealth
+	state.stamina = state.maxStamina
+	state.guard = state.maxGuard
+	state.blocking = false
+	state.stunnedUntil = 0
+	state.busyUntil = 0
+	state.regenBlockedUntil = 0
+	state.dodgeUntil = 0
+	state.invulnerableUntil = 0
+	state.dodgeReadyAt = 0
+	state.combo = 0
+	state.comboExpiresAt = 0
+	state.ko = false
+	state.guardBrokenUntil = 0
+end
+
+function CombatCore.healthFraction(state: FighterState): number
+	return if state.maxHealth > 0 then state.health / state.maxHealth else 0
+end
+
+return CombatCore
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="7">
+        <Properties>
+          <string name="Name">Config</string>
+          <string name="Source"><![CDATA[--!strict
+-- Knckout Ring tuning. Everything the game balances around lives here.
+
+export type AttackId = "Jab" | "Cross" | "Hook" | "Uppercut"
+
+export type AttackDef = {
+	damage: number,
+	stamina: number,
+	windup: number,
+	active: number,
+	recovery: number,
+	range: number,
+	arcDegrees: number,
+	knockback: number,
+	lift: number,
+	stun: number,
+	guardDamage: number,
+	shake: number,
+	lunge: number,
+}
+
+export type AnimSlot =
+	"Idle"
+	| "Guard"
+	| "Jab"
+	| "Cross"
+	| "Hook"
+	| "Uppercut"
+	| "Block"
+	| "Dodge"
+	| "Hit"
+	| "KO"
+	| "Victory"
+	| "Intro"
+	| "Stun"
+
+local Attacks: { [string]: AttackDef } = {
+	Jab = {
+		damage = 5,
+		stamina = 7,
+		windup = 0.10,
+		active = 0.08,
+		recovery = 0.16,
+		range = 3.8,
+		arcDegrees = 60,
+		knockback = 4,
+		lift = 0,
+		stun = 0.16,
+		guardDamage = 8,
+		shake = 0.22,
+		lunge = 0.6,
+	},
+	Cross = {
+		damage = 9,
+		stamina = 11,
+		windup = 0.16,
+		active = 0.09,
+		recovery = 0.24,
+		range = 4.1,
+		arcDegrees = 50,
+		knockback = 7,
+		lift = 0,
+		stun = 0.26,
+		guardDamage = 14,
+		shake = 0.4,
+		lunge = 1.0,
+	},
+	Hook = {
+		damage = 12,
+		stamina = 15,
+		windup = 0.22,
+		active = 0.10,
+		recovery = 0.30,
+		range = 3.8,
+		arcDegrees = 95,
+		knockback = 9,
+		lift = 0.5,
+		stun = 0.32,
+		guardDamage = 20,
+		shake = 0.6,
+		lunge = 1.2,
+	},
+	Uppercut = {
+		damage = 16,
+		stamina = 22,
+		windup = 0.28,
+		active = 0.10,
+		recovery = 0.40,
+		range = 3.4,
+		arcDegrees = 45,
+		knockback = 13,
+		lift = 7,
+		stun = 0.45,
+		guardDamage = 30,
+		shake = 0.9,
+		lunge = 1.4,
+	},
+}
+
+local Match = {
+	roundsToWin = 2,
+	maxRounds = 3,
+	roundTime = 60,
+	introTime = 3,
+	betweenRounds = 5,
+	maxHealth = 100,
+	maxStamina = 100,
+	maxGuard = 100,
+	staminaRegen = 15,
+	staminaRegenDelay = 0.75,
+	guardRegen = 9,
+	guardRegenDelay = 1.1,
+	walkSpeed = 15,
+	sprintSpeed = 21,
+	blockWalkSpeed = 6,
+	dodgeStamina = 18,
+	dodgeDuration = 0.32,
+	dodgeInvulnerable = 0.24,
+	dodgeCooldown = 0.35,
+	dodgeSpeed = 34,
+	guardBreakStun = 1.15,
+	comboWindow = 1.6,
+	comboStep = 0.05,
+	comboCap = 1.3,
+	ringSize = 36,
+	ringRopeHeight = 3.4,
+	spawnGap = 9,
+}
+
+-- Fill these with Animation asset ids after importing your Mixamo FBX files.
+-- See README.md ("Mixamo pipeline"). Empty ids use the built-in procedural
+-- fallback, so the game is playable before you import anything.
+local Animations: { [AnimSlot]: string } = {
+	Idle = "",
+	Guard = "",
+	Jab = "",
+	Cross = "",
+	Hook = "",
+	Uppercut = "",
+	Block = "",
+	Dodge = "",
+	Hit = "",
+	KO = "",
+	Victory = "",
+	Intro = "",
+	Stun = "",
+}
+
+-- Palette is only meaningful inside Roblox. The rules and AI modules are
+-- also run headlessly by tests/run.luau, so guard the Color3 calls and fall
+-- back to plain numbers there.
+local hasColor = (Color3 :: any) ~= nil
+
+local Palette: { [string]: any } = if hasColor then {
+	canvas = Color3.fromRGB(236, 226, 206),
+	ink = Color3.fromRGB(20, 24, 29),
+	paper = Color3.fromRGB(246, 240, 229),
+	redCorner = Color3.fromRGB(200, 54, 44),
+	blueCorner = Color3.fromRGB(42, 92, 168),
+	gold = Color3.fromRGB(232, 185, 76),
+	staminaGreen = Color3.fromRGB(126, 176, 94),
+	guardBlue = Color3.fromRGB(96, 152, 196),
+	ringFloor = Color3.fromRGB(36, 52, 54),
+	ropes = Color3.fromRGB(226, 214, 190),
+} else {}
+
+-- Indexing a union-keyed table upsets the new solver, so callers go through
+-- this accessor and keep precise `AttackId` typing at the call site.
+local function attack(id: string): AttackDef
+	if Attacks[id] then
+		return Attacks[id]
+	end
+	return Attacks.Jab
+end
+
+local Config = {
+	Attacks = Attacks,
+	attack = attack,
+	AttackOrder = { "Jab", "Cross", "Hook", "Uppercut" } :: { AttackId },
+	Match = Match,
+	Animations = Animations,
+	Palette = Palette,
+
+	-- Bot profiles. reaction = seconds between decisions, blockChance and
+	-- dodgeChance are responses to an incoming punch, aggression scales
+	-- how often it throws instead of resetting to range.
+	Bots = {
+		Rookie = { reaction = 0.42, blockChance = 0.35, dodgeChance = 0.10, aggression = 0.35, comboLove = 0.25, punish = 0.2, speed = 11 },
+		Contender = { reaction = 0.28, blockChance = 0.55, dodgeChance = 0.22, aggression = 0.55, comboLove = 0.5, punish = 0.5, speed = 13 },
+		Champion = { reaction = 0.17, blockChance = 0.7, dodgeChance = 0.38, aggression = 0.72, comboLove = 0.8, punish = 0.85, speed = 15 },
+	},
+}
+
+return Config
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="8">
+        <Properties>
+          <string name="Name">Net</string>
+          <string name="Source"><![CDATA[--!strict
+-- Single place that owns the RemoteEvent names. Modules call these helpers
+-- instead of scattering WaitForChild calls around the codebase.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+
+local Net = {}
+
+local NAMES: { [string]: string } = {
+	RequestAttack = "RequestAttack",
+	RequestBlock = "RequestBlock",
+	RequestDodge = "RequestDodge",
+	RequestMove = "RequestMove",
+	RequestQueue = "RequestQueue",
+	RequestCancelQueue = "RequestCancelQueue",
+	Snapshot = "Snapshot",
+	CombatEvent = "CombatEvent",
+	SetCameraMode = "SetCameraMode",
+}
+
+local folder: Folder? = nil
+
+local function remotesFolder(): Folder
+	if folder then
+		return folder
+	end
+	local existing = ReplicatedStorage:FindFirstChild("Remotes")
+	if existing and existing:IsA("Folder") then
+		folder = existing
+		return existing
+	end
+	if RunService:IsServer() then
+		local created = Instance.new("Folder")
+		created.Name = "Remotes"
+		created.Parent = ReplicatedStorage
+		folder = created
+		return created
+	end
+	local waited = ReplicatedStorage:WaitForChild("Remotes", 30)
+	if not waited or not waited:IsA("Folder") then
+		error("Remotes folder never arrived; is the server script running?")
+	end
+	folder = waited
+	return waited
+end
+
+function Net.ensureCreated()
+	local parent = remotesFolder()
+	for _, name in NAMES do
+		if not parent:FindFirstChild(name) then
+			local remote = Instance.new("RemoteEvent")
+			remote.Name = name
+			remote.Parent = parent
+		end
+	end
+end
+
+local function remote(name: string): RemoteEvent
+	local found = remotesFolder():WaitForChild(name, 30)
+	if not found or not found:IsA("RemoteEvent") then
+		error(`RemoteEvent {name} missing`)
+	end
+	return found
+end
+
+function Net.requestAttack(): RemoteEvent
+	return remote(NAMES.RequestAttack)
+end
+
+function Net.requestBlock(): RemoteEvent
+	return remote(NAMES.RequestBlock)
+end
+
+function Net.requestDodge(): RemoteEvent
+	return remote(NAMES.RequestDodge)
+end
+
+function Net.requestMove(): RemoteEvent
+	return remote(NAMES.RequestMove)
+end
+
+function Net.requestQueue(): RemoteEvent
+	return remote(NAMES.RequestQueue)
+end
+
+function Net.requestCancelQueue(): RemoteEvent
+	return remote(NAMES.RequestCancelQueue)
+end
+
+function Net.snapshot(): RemoteEvent
+	return remote(NAMES.Snapshot)
+end
+
+function Net.combatEvent(): RemoteEvent
+	return remote(NAMES.CombatEvent)
+end
+
+function Net.setCameraMode(): RemoteEvent
+	return remote(NAMES.SetCameraMode)
+end
+
+return Net
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="9">
+        <Properties>
+          <string name="Name">Poser</string>
+          <string name="Source"><![CDATA[--!strict
+-- Turns torso-space pose rotations into Motor6D.Transform values for a rig.
+--
+-- Why this exists: R6 and R15 rigs have different joint offsets and different
+-- baked rotations inside their C0 values. Writing Motor6D.Transform directly
+-- would mean every pose needed a different version per rig. Instead we rotate
+-- around the joint's pivot expressed in *torso space*, which is the space the
+-- poses in AnimationLibrary are authored in.
+--
+-- For a Motor6D joint with parts Part0 (parent) and Part1 (limb), Roblox
+-- computes:
+--     Part1.CFrame = Part0.CFrame * C0 * Transform * C1:Inverse()
+-- The rest pose is Transform = identity. Rotating the limb about the pivot p
+-- (in Part0 space) by R gives:
+--     Transform = C0:Inverse() * T(p) * R * T(-p) * C0
+-- which is exactly what jointTransform() below computes. Every function here is
+-- pure so it can be unit tested (see tests/poser.spec.luau).
+
+local Poser = {}
+
+export type JointTransform = CFrame
+
+-- Some rigs (R15 especially) name the parent part differently but the motor
+-- name is stable, so poses are keyed by Motor6D name.
+export type PoseMap = { [string]: CFrame }
+
+-- Rotate a joint about a pivot in parent-part space.
+function Poser.jointTransform(c0: CFrame, rotation: CFrame): CFrame
+	local pivot = c0.Position
+	local aboutPivot = CFrame.new(pivot) * rotation * CFrame.new(-pivot)
+	return c0:Inverse() * aboutPivot * c0
+end
+
+-- Compose an additive offset (like a small root bob) with the rotation.
+function Poser.jointTransformWithOffset(c0: CFrame, rotation: CFrame, offset: Vector3): CFrame
+	local pivot = c0.Position
+	local move = CFrame.new(pivot + offset) * rotation * CFrame.new(-pivot)
+	return c0:Inverse() * move * c0
+end
+
+-- Build the full set of Motor6D.Transform values for a pose.
+-- `c0Of` supplies the stored rest C0 for a motor; it is injected so this stays
+-- testable without Instances.
+function Poser.computeTransforms(
+	pose: PoseMap,
+	c0Of: (motorName: string) -> CFrame?
+): { [string]: CFrame }
+	local result: { [string]: CFrame } = {}
+	for motorName, rotation in pose do
+		local c0 = c0Of(motorName)
+		if c0 then
+			result[motorName] = Poser.jointTransform(c0, rotation)
+		end
+	end
+	return result
+end
+
+-- Blend two poses. Joints present in only one pose are blended against the
+-- identity, so a guard pose can fade into a jab cleanly.
+function Poser.blend(a: PoseMap, b: PoseMap, t: number): PoseMap
+	local alpha = math.clamp(t, 0, 1)
+	local out: PoseMap = {}
+	for name, cf in a do
+		out[name] = cf:Lerp(b[name] or CFrame.identity, alpha)
+	end
+	for name, cf in b do
+		if not out[name] then
+			out[name] = CFrame.identity:Lerp(cf, alpha)
+		end
+	end
+	return out
+end
+
+-- Boxer rigs the game builds itself. Standard names so Humanoid and the
+-- Animator both understand them, with extra segments for elbows and knees.
+Poser.BOXER_JOINTS = {
+	"RootJoint",
+	"Waist",
+	"Neck",
+	"LeftShoulder",
+	"LeftElbow",
+	"LeftWrist",
+	"RightShoulder",
+	"RightElbow",
+	"RightWrist",
+	"LeftHip",
+	"LeftKnee",
+	"LeftAnkle",
+	"RightHip",
+	"RightKnee",
+	"RightAnkle",
+}
+
+-- Maps pose joint names to the Motor6D names used by each rig family.
+local R6_MOTORS: { [string]: string } = {
+	RootJoint = "RootJoint",
+	Waist = "RootJoint", -- R6 has no waist; torso rotation rides the root.
+	Neck = "Neck",
+	LeftShoulder = "Left Shoulder",
+	RightShoulder = "Right Shoulder",
+	LeftHip = "Left Hip",
+	RightHip = "Right Hip",
+}
+
+function Poser.motorNameFor(joint: string, rigType: "R6" | "R15" | "Boxer"): string?
+	if rigType == "Boxer" then
+		return if table.find(Poser.BOXER_JOINTS, joint) then joint else nil
+	end
+	if rigType == "R15" then
+		return joint
+	end
+	return R6_MOTORS[joint]
+end
+
+-- Detect which family a humanoid rig belongs to.
+function Poser.detectRigType(model: Model): "R6" | "R15" | "Boxer"
+	if model:GetAttribute("BoxerRig") == true then
+		return "Boxer"
+	end
+	local torso = model:FindFirstChild("UpperTorso")
+	if torso then
+		return "R15"
+	end
+	return "R6"
+end
+
+function Poser.rigTypeNames(rigType: "R6" | "R15" | "Boxer"): { [string]: string }
+	local map: { [string]: string } = {}
+	if rigType == "Boxer" then
+		for _, joint in Poser.BOXER_JOINTS do
+			map[joint] = joint
+		end
+	elseif rigType == "R15" then
+		for _, joint in Poser.BOXER_JOINTS do
+			map[joint] = joint
+		end
+	else
+		for joint, motor in R6_MOTORS do
+			map[joint] = motor
+		end
+	end
+	return map
+end
+
+return Poser
+]]></string>
+        </Properties>
+      </Item>
+      <Item class="ModuleScript" referent="10">
+        <Properties>
+          <string name="Name">Types</string>
+          <string name="Source"><![CDATA[--!strict
+-- Shared data shapes sent between server and client.
+
+export type Corner = "Red" | "Blue"
+
+export type FighterInfo = {
+	id: string,
+	name: string,
+	corner: Corner,
+	health: number,
+	maxHealth: number,
+	stamina: number,
+	maxStamina: number,
+	guard: number,
+	maxGuard: number,
+	blocking: boolean,
+	combo: number,
+	isBot: boolean,
+	connected: boolean,
+}
+
+export type Phase = "Lobby" | "Queued" | "Intro" | "Round" | "RoundEnd" | "MatchEnd"
+
+export type Snapshot = {
+	phase: Phase,
+	round: number,
+	maxRounds: number,
+	clock: number,
+	countdown: number,
+	redScore: number,
+	blueScore: number,
+	redId: string?,
+	blueId: string?,
+	fighters: { FighterInfo },
+	you: string?,
+	corner: Corner?,
+	banner: string?,
+	bannerDetail: string?,
+	queueSize: number,
+	cameraMode: string,
+}
+
+-- Tagged dictionary; kept loose so new event kinds don't require a union
+-- rewrite in every consumer.
+export type CombatEvent = { [string]: any }
+
+export type QueueRequest = {
+	mode: "PvP" | "AI",
+	difficulty: string?,
+}
+
+return {}
+]]></string>
+        </Properties>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="ServerScriptService" referent="11">
+    <Properties>
+      <string name="Name">ServerScriptService</string>
+    </Properties>
+    <Item class="Script" referent="12">
+      <Properties>
+        <string name="Name">Server</string>
+        <token name="RunContext">0</token>
+        <string name="Source"><![CDATA[--!strict
+-- Server entry point.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Net = require(Shared.Net)
+local Match = require(script.lib.Match)
+
+Net.ensureCreated()
+Match.start()
+
+-- Lobby bookkeeping: players stand outside the ring until they queue.
+Players.PlayerAdded:Connect(function(player: Player)
+	player.CharacterAdded:Connect(function(character: Model)
+		local humanoid = character:WaitForChild("Humanoid", 8)
+		if humanoid and humanoid:IsA("Humanoid") then
+			humanoid.WalkSpeed = 16
+		end
+	end)
+end)
+]]></string>
+      </Properties>
+      <Item class="Folder" referent="13">
+        <Properties>
+          <string name="Name">Engine</string>
+        </Properties>
+        <Item class="ModuleScript" referent="14">
+          <Properties>
+            <string name="Name">CharacterEngine</string>
+            <string name="Source">--!strict
+local Players = game:GetService("Players")
+
+local CharacterEngine = {}
+
+-- Waits for all critical components to exist
+function CharacterEngine.waitForFullCharacter(player: Player): Model
+	local character = player.Character or player.CharacterAdded:Wait()
+	
+	-- Wait for PrimaryPart (usually HumanoidRootPart)
+	while not character.PrimaryPart do
+		character.AncestryChanged:Wait()
+	end
+	
+	-- Wait for Humanoid
+	local humanoid = character:WaitForChild("Humanoid", 5)
+	if not humanoid then
+		warn(`[CharacterEngine] Humanoid not found for {player.Name}`)
+	end
+	
+	return character
+end
+
+-- Safe player iteration (handles players already in game + new joins)
+function CharacterEngine.onPlayerReady(callback: (Player, Model) -&gt; ())
+	local function onCharacterAdded(player: Player)
+		local character = CharacterEngine.waitForFullCharacter(player)
+		task.spawn(callback, player, character)
+	end
+
+	-- Handle existing players
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player.Character then
+			onCharacterAdded(player)
+		end
+	end
+	
+	-- Handle future players
+	Players.PlayerAdded:Connect(function(player: Player)
+		player.CharacterAdded:Connect(function()
+			onCharacterAdded(player)
+		end)
+	end)
+end
+
+return CharacterEngine</string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="15">
+          <Properties>
+            <string name="Name">ObjectFactory</string>
+            <string name="Source">--!strict
+local ObjectFactory = {}
+
+export type InstanceConfig = {
+	className: string,
+	properties: {[string]: any}?,
+	children: {InstanceConfig}?,
+}
+
+function ObjectFactory.build(config: InstanceConfig): Instance
+	local instance = Instance.new(config.className)
+	
+	if config.properties then
+		for prop, value in pairs(config.properties) do
+			(instance :: any)[prop] = value
+		end
+	end
+	
+	if config.children then
+		for _, childConfig in ipairs(config.children) do
+			local child = ObjectFactory.build(childConfig)
+			child.Parent = instance
+		end
+	end
+	
+	return instance
+end
+
+-- High-value constraint follower
+function ObjectFactory.createFollower(target: Model, follower: BasePart)
+	local attachment = Instance.new("Attachment")
+	attachment.Parent = target.PrimaryPart or target:FindFirstChildWhichIsA("BasePart", true)
+	
+	local alignPosition = Instance.new("AlignPosition")
+	alignPosition.Attachment0 = attachment
+	alignPosition.Attachment1 = follower:FindFirstChildWhichIsA("Attachment") or Instance.new("Attachment", follower)
+	alignPosition.MaxForce = math.huge
+	alignPosition.MaxVelocity = 50
+	alignPosition.Responsiveness = 100
+	alignPosition.Parent = follower
+	
+	-- Auto-cleanup when the target dies or is removed. The connection variable
+	-- has to exist before the callback that closes over it.
+	local conn: RBXScriptConnection? = nil
+	conn = game:GetService("RunService").Heartbeat:Connect(function()
+		if not target.Parent or not target:IsDescendantOf(workspace) then
+			if conn then
+				conn:Disconnect()
+				conn = nil
+			end
+			follower:Destroy()
+		end
+	end)
+	
+	return attachment
+end
+
+return ObjectFactory</string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="16">
+          <Properties>
+            <string name="Name">SpatialEngine</string>
+            <string name="Source">--!strict
+local Workspace = game:GetService("Workspace")
+
+export type RaycastParamsConfig = {
+	FilterDescendantsInstances: {Instance}?,
+	FilterType: Enum.RaycastFilterType?,
+	CollisionGroup: string?,
+	IgnoreWater: boolean?
+}
+
+local SpatialEngine = {}
+
+-- Optimized, reusable RaycastParams cache
+local defaultParams = RaycastParams.new()
+defaultParams.FilterType = Enum.RaycastFilterType.Exclude
+defaultParams.IgnoreWater = true
+
+function SpatialEngine.castRay(
+	origin: Vector3, 
+	direction: Vector3, 
+	config: RaycastParamsConfig?
+): RaycastResult?
+	local params = defaultParams
+	if config then
+		if config.FilterDescendantsInstances then
+			params.FilterDescendantsInstances = config.FilterDescendantsInstances
+		end
+		if config.FilterType then
+			params.FilterType = config.FilterType
+		end
+		if config.CollisionGroup then
+			params.CollisionGroup = config.CollisionGroup
+		end
+		if config.IgnoreWater ~= nil then
+			params.IgnoreWater = config.IgnoreWater
+		end
+	end
+	
+	return Workspace:Raycast(origin, direction, params)
+end
+
+-- High-value: Attribute-based searching (faster and safer than string matching)
+function SpatialEngine.findFirstChildWithAttribute(parent: Instance, attrName: string, attrValue: any): Instance?
+	for _, child in ipairs(parent:GetChildren()) do
+		local value = child:GetAttribute(attrName)
+		if value == attrValue then
+			return child
+		end
+	end
+	return nil
+end
+
+return SpatialEngine</string>
+          </Properties>
+        </Item>
+      </Item>
+      <Item class="Folder" referent="17">
+        <Properties>
+          <string name="Name">lib</string>
+        </Properties>
+        <Item class="ModuleScript" referent="18">
+          <Properties>
+            <string name="Name">Arena</string>
+            <string name="Source"><![CDATA[--!strict
+-- Builds the arena entirely in code so the place works from an empty baseplate.
+-- Ring, ropes, corner posts, house lights, crowd stands and decals.
+
+local Lighting = game:GetService("Lighting")
+local Workspace = game:GetService("Workspace")
+
+local Config = require(game:GetService("ReplicatedStorage").Shared.Config)
+
+local Arena = {}
+
+local function part(props: { [string]: any }, parent: Instance): Part
+	local p = Instance.new("Part")
+	p.Anchored = true
+	p.CanCollide = true
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	for key, value in pairs(props) do
+		(p :: any)[key] = value
+	end
+	p.Parent = parent
+	return p
+end
+
+local function cylinder(props: { [string]: any }, parent: Instance): Part
+	local p = part(props, parent)
+	local mesh = Instance.new("SpecialMesh")
+	mesh.MeshType = Enum.MeshType.Cylinder
+	mesh.Scale = Vector3.new(0.98, 0.98, 1)
+	mesh.Parent = p
+	return p
+end
+
+local function ropeRing(parent: Instance, radius: number, height: number, thickness: number, color: Color3)
+	-- Ropes are drawn as a ring of short cylinders so they read as rope, not
+	-- as a floating torus that clips through the fighters.
+	local segments = 28
+	for i = 1, segments do
+		local a = (i / segments) * math.pi * 2
+		local nextA = ((i + 1) / segments) * math.pi * 2
+		local p1 = Vector3.new(math.cos(a) * radius, height, math.sin(a) * radius)
+		local p2 = Vector3.new(math.cos(nextA) * radius, height, math.sin(nextA) * radius)
+		local mid = (p1 + p2) / 2
+		local length = (p2 - p1).Magnitude + 0.06
+		local seg = cylinder({
+			Name = "Rope",
+			Size = Vector3.new(thickness, length, thickness),
+			CFrame = CFrame.lookAt(mid, p2) * CFrame.Angles(math.rad(90), 0, 0),
+			Color = color,
+			Material = Enum.Material.Fabric,
+			CanCollide = false,
+			CastShadow = false,
+		}, parent)
+		seg.Name = "Rope"
+	end
+end
+
+local function crowd(parent: Instance)
+	local seats = Instance.new("Folder")
+	seats.Name = "Crowd"
+	seats.Parent = parent
+	local rng = Random.new(7)
+	local ringRadius = Config.Match.ringSize / 2
+
+	for tier = 1, 6 do
+		local radius = ringRadius + 10 + tier * 5
+		local height = 3 + tier * 2.6
+		local count = math.floor(radius * 2.4)
+		for i = 1, count do
+			local a = (i / count) * math.pi * 2
+			-- Leave the camera-side apron clear.
+			if math.abs(math.sin(a)) > 0.16 or math.cos(a) > 0 then
+				local torso = part({
+					Name = "Fan",
+					Size = Vector3.new(1.1, 1.5, 1.1),
+					CFrame = CFrame.new(math.cos(a) * radius, height, math.sin(a) * radius) * CFrame.Angles(0, -a, 0),
+					Color = Color3.fromHSV(rng:NextNumber(0, 1), 0.35, rng:NextNumber(0.2, 0.55)),
+					Material = Enum.Material.SmoothPlastic,
+					CanCollide = false,
+					CastShadow = false,
+				}, seats)
+				local head = part({
+					Name = "Head",
+					Shape = Enum.PartType.Ball,
+					Size = Vector3.new(0.9, 0.9, 0.9),
+					CFrame = torso.CFrame * CFrame.new(0, 1.1, 0),
+					Color = Color3.fromRGB(92, 66, 54),
+					Material = Enum.Material.SmoothPlastic,
+					CanCollide = false,
+					CastShadow = false,
+				}, seats)
+				head.Name = "Head"
+			end
+		end
+	end
+end
+
+function Arena.build()
+	local existing = Workspace:FindFirstChild("KnockoutRing")
+	if existing then
+		existing:Destroy()
+	end
+
+	local root = Instance.new("Folder")
+	root.Name = "KnockoutRing"
+	root.Parent = Workspace
+
+	local ringRadius = Config.Match.ringSize / 2
+	local baseY = 6
+
+	local apron = part({
+		Name = "Apron",
+		Size = Vector3.new(ringRadius * 2 + 10, 1.4, ringRadius * 2 + 10),
+		CFrame = CFrame.new(0, baseY - 1.2, 0),
+		Color = Config.Palette.ink,
+		Material = Enum.Material.Metal,
+	}, root)
+	apron.Name = "Apron"
+
+	-- Canvas with a painted center logo.
+	local canvas = part({
+		Name = "Canvas",
+		Size = Vector3.new(ringRadius * 2, 0.7, ringRadius * 2),
+		CFrame = CFrame.new(0, baseY, 0),
+		Color = Config.Palette.ringFloor,
+		Material = Enum.Material.Fabric,
+	}, root)
+	canvas.Name = "Canvas"
+
+	local paint = Instance.new("Texture")
+	paint.Name = "CanvasPaint"
+	paint.Texture = "rbxasset://textures/ui/GuiImagePlaceholder.png"
+	paint.Transparency = 0.78
+	paint.Face = Enum.NormalId.Top
+	paint.Parent = canvas
+
+	local center = part({
+		Name = "CenterMark",
+		Shape = Enum.PartType.Cylinder,
+		Size = Vector3.new(0.12, 12, 12),
+		CFrame = CFrame.new(0, baseY + 0.4, 0) * CFrame.Angles(0, 0, math.rad(90)),
+		Color = Config.Palette.gold,
+		Material = Enum.Material.SmoothPlastic,
+		CanCollide = false,
+	}, root)
+	center.Name = "CenterMark"
+
+	-- Ropes on all four sides at three heights.
+	for _, h in { 1.2, 2.15, 3.1 } do
+		ropeRing(root, ringRadius, baseY + h, 0.16, Config.Palette.ropes)
+	end
+
+	-- Corner posts in red/blue/neutral, topped with pads.
+	type CornerDef = { pos: Vector3, color: Color3 }
+	local corners: { CornerDef } = {
+		{ pos = Vector3.new(ringRadius, 0, ringRadius), color = Config.Palette.redCorner },
+		{ pos = Vector3.new(-ringRadius, 0, -ringRadius), color = Config.Palette.blueCorner },
+		{ pos = Vector3.new(ringRadius, 0, -ringRadius), color = Config.Palette.gold },
+		{ pos = Vector3.new(-ringRadius, 0, ringRadius), color = Config.Palette.gold },
+	}
+	for _, data in corners do
+		local pos = data.pos
+		local color = data.color
+		local post = cylinder({
+			Name = "Post",
+			Size = Vector3.new(0.5, 4.6, 0.5),
+			CFrame = CFrame.new(pos.X, baseY + 2.3, pos.Z),
+			Color = color,
+			Material = Enum.Material.Metal,
+		}, root)
+		post.Name = "Post"
+
+		local pad = part({
+			Name = "Pad",
+			Size = Vector3.new(1.3, 1.9, 1.3),
+			CFrame = CFrame.new(pos.X, baseY + 2.6, pos.Z),
+			Color = color,
+			Material = Enum.Material.Fabric,
+			CanCollide = false,
+		}, root)
+		pad.Name = "Pad"
+	end
+
+	-- Floor outside the ring so players never fall into the void.
+	local floor = part({
+		Name = "Floor",
+		Size = Vector3.new(420, 2, 420),
+		CFrame = CFrame.new(0, -1, 0),
+		Color = Color3.fromRGB(22, 25, 28),
+		Material = Enum.Material.Slate,
+	}, root)
+	floor.Name = "Floor"
+
+	crowd(root)
+
+	-- Lighting rig: a dark hall with hot overhead spots on the canvas.
+	Lighting.Ambient = Color3.fromRGB(18, 16, 17)
+	Lighting.OutdoorAmbient = Color3.fromRGB(12, 12, 16)
+	Lighting.Brightness = 1.1
+	Lighting.ClockTime = 20.5
+	Lighting.FogEnd = 260
+	Lighting.FogColor = Color3.fromRGB(10, 9, 12)
+	Lighting.FogStart = 60
+
+	local existingRig = Lighting:FindFirstChild("RingRig")
+	if existingRig then
+		existingRig:Destroy()
+	end
+	local rig = Instance.new("Folder")
+	rig.Name = "RingRig"
+	rig.Parent = Lighting
+
+	local function spot(offset: Vector3, target: Vector3, brightness: number, color: Color3, angle: number)
+		local light = Instance.new("SpotLight")
+		light.Brightness = brightness
+		light.Range = 120
+		light.Angle = angle
+		light.Color = color
+		light.Face = Enum.NormalId.Bottom
+		light.Shadows = true
+		local anchor = part({
+			Name = "Lamp",
+			Size = Vector3.new(2.2, 0.5, 2.2),
+			CFrame = CFrame.lookAt(offset, target) * CFrame.Angles(math.rad(-90), 0, 0),
+			Color = Color3.fromRGB(14, 14, 16),
+			Material = Enum.Material.Metal,
+			CanCollide = false,
+			CastShadow = false,
+		}, rig)
+		light.Parent = anchor
+	end
+
+	spot(Vector3.new(0, 34, 0), Vector3.new(0, 0, 0), 3.4, Color3.fromRGB(255, 236, 208), 90)
+	spot(Vector3.new(16, 26, 16), Vector3.new(0, 6, 0), 2.0, Color3.fromRGB(255, 214, 170), 70)
+	spot(Vector3.new(-16, 26, -16), Vector3.new(0, 6, 0), 2.0, Color3.fromRGB(170, 206, 255), 70)
+	spot(Vector3.new(0, 20, -26), Vector3.new(0, 6, 0), 1.2, Color3.fromRGB(255, 120, 90), 60)
+	spot(Vector3.new(0, 20, 26), Vector3.new(0, 6, 0), 1.2, Color3.fromRGB(90, 150, 255), 60)
+
+	local existingFx = Lighting:FindFirstChild("RingFx")
+	if existingFx then
+		existingFx:Destroy()
+	end
+	local fx = Instance.new("Folder")
+	fx.Name = "RingFx"
+	fx.Parent = Lighting
+
+	local bloom = Instance.new("BloomEffect")
+	bloom.Intensity = 0.55
+	bloom.Size = 28
+	bloom.Threshold = 0.9
+	bloom.Parent = fx
+
+	local colorCorrection = Instance.new("ColorCorrectionEffect")
+	colorCorrection.Contrast = 0.12
+	colorCorrection.Saturation = -0.06
+	colorCorrection.TintColor = Color3.fromRGB(255, 244, 228)
+	colorCorrection.Parent = fx
+
+	local atmosphere = Instance.new("Atmosphere")
+	atmosphere.Density = 0.42
+	atmosphere.Haze = 2.2
+	atmosphere.Color = Color3.fromRGB(122, 110, 102)
+	atmosphere.Decay = Color3.fromRGB(60, 50, 52)
+	atmosphere.Glare = 0.25
+	atmosphere.Parent = fx
+
+	-- Spawn location used only for lobby visitors, kept off the canvas.
+	local spawn = Instance.new("SpawnLocation")
+	spawn.Name = "LobbySpawn"
+	spawn.Size = Vector3.new(6, 0.4, 6)
+	spawn.CFrame = CFrame.new(0, 0.2, ringRadius + 22)
+	spawn.Anchored = true
+	spawn.CanCollide = true
+	spawn.Transparency = 1
+	spawn.Neutral = true
+	spawn.Duration = 0
+	spawn.Parent = root
+
+	return root, baseY, ringRadius
+end
+
+return Arena
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="19">
+          <Properties>
+            <string name="Name">BoxerFactory</string>
+            <string name="Source"><![CDATA[--!strict
+-- Builds the boxing rigs used in the ring.
+--
+-- Why a custom rig instead of player avatars: boxers need real elbows, knees,
+-- ankles and wrist joints for the pose layer, plus consistent proportions for
+-- Mixamo retargeting. A custom rig also means no accessory or package geometry
+-- clipping through gloves, and fights look identical for every player.
+--
+-- Joint names match R15's Motor6D names (LeftShoulder, LeftElbow, LeftWrist,
+-- LeftHip, LeftKnee, LeftAnkle, Waist, Neck) so a rigged Mixamo FBX can retarget
+-- onto it directly. The root motor is named RootJoint to match the pose keys.
+
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Config = require(ReplicatedStorage.Shared.Config)
+
+local BoxerFactory = {}
+
+export type Rig = {
+	model: Model,
+	humanoid: Humanoid,
+	root: BasePart,
+	joints: { [string]: Motor6D },
+	c0: { [string]: CFrame },
+	rigType: "R6" | "R15" | "Boxer",
+}
+
+local SKINS = {
+	Color3.fromRGB(226, 178, 140),
+	Color3.fromRGB(198, 145, 106),
+	Color3.fromRGB(158, 106, 72),
+	Color3.fromRGB(112, 74, 50),
+	Color3.fromRGB(232, 196, 162),
+}
+
+local function makePart(name: string, size: Vector3, color: Color3, material: Enum.Material, parent: Instance): Part
+	local p = Instance.new("Part")
+	p.Name = name
+	p.Size = size
+	p.Color = color
+	p.Material = material
+	p.TopSurface = Enum.SurfaceType.Smooth
+	p.BottomSurface = Enum.SurfaceType.Smooth
+	p.CanCollide = false
+	p.CanQuery = false
+	p.CanTouch = false
+	p.Massless = true
+	p.Parent = parent
+	return p
+end
+
+local function weldJoint(
+	name: string,
+	part0: BasePart,
+	part1: BasePart,
+	jointWorld: CFrame,
+	parent: Instance
+): (Motor6D, CFrame)
+	local motor = Instance.new("Motor6D")
+	motor.Name = name
+	motor.Part0 = part0
+	motor.Part1 = part1
+	local c0 = part0.CFrame:Inverse() * jointWorld
+	local c1 = part1.CFrame:Inverse() * jointWorld
+	motor.C0 = c0
+	motor.C1 = c1
+	motor.Parent = parent
+	return motor, c0
+end
+
+-- One arm chain: shoulder -> elbow -> wrist, all authored at rest with the arm
+-- hanging at the fighter's side so the pose layer can swing it up.
+local function buildArm(
+	parent: Instance,
+	side: "Left" | "Right",
+	sign: number,
+	torso: BasePart,
+	skin: Color3,
+	glove: Color3
+): ({ [string]: Motor6D }, { [string]: CFrame })
+	local shoulderX = sign * 1.42
+	local shoulderY = 4.62
+	local upper = makePart(`{side}UpperArm`, Vector3.new(0.78, 1.28, 0.78), skin, Enum.Material.SmoothPlastic, parent)
+	upper.CFrame = CFrame.new(shoulderX, 3.94, 0)
+	local lower = makePart(`{side}LowerArm`, Vector3.new(0.7, 1.12, 0.7), skin, Enum.Material.SmoothPlastic, parent)
+	lower.CFrame = CFrame.new(shoulderX, 2.86, 0)
+	local hand = makePart(`{side}Hand`, Vector3.new(0.98, 0.98, 0.98), glove, Enum.Material.Leather, parent)
+	hand.Shape = Enum.PartType.Ball
+	hand.CFrame = CFrame.new(shoulderX, 2.06, 0)
+
+	local joints: { [string]: Motor6D } = {}
+	local c0s: { [string]: CFrame } = {}
+
+	local shoulder, shoulderC0 = weldJoint(
+		`{side}Shoulder`,
+		torso,
+		upper,
+		CFrame.new(shoulderX, shoulderY, 0),
+		parent
+	)
+	joints[`{side}Shoulder`] = shoulder
+	c0s[`{side}Shoulder`] = shoulderC0
+
+	local elbow, elbowC0 = weldJoint(`{side}Elbow`, upper, lower, CFrame.new(shoulderX, 3.3, 0), parent)
+	joints[`{side}Elbow`] = elbow
+	c0s[`{side}Elbow`] = elbowC0
+
+	local wrist, wristC0 = weldJoint(`{side}Wrist`, lower, hand, CFrame.new(shoulderX, 2.42, 0), parent)
+	joints[`{side}Wrist`] = wrist
+	c0s[`{side}Wrist`] = wristC0
+
+	-- Wrist strap so the glove reads as a glove, not a floating ball.
+	local cuff = makePart(`{side}Cuff`, Vector3.new(0.84, 0.26, 0.84), glove, Enum.Material.Leather, parent)
+	cuff.CFrame = CFrame.new(shoulderX, 2.56, 0)
+	cuff.Massless = true
+	local cuffWeld = Instance.new("WeldConstraint")
+	cuffWeld.Part0 = cuff
+	cuffWeld.Part1 = lower
+	cuffWeld.Parent = cuff
+
+	return joints, c0s
+end
+
+local function buildLeg(
+	parent: Instance,
+	side: "Left" | "Right",
+	sign: number,
+	torso: BasePart,
+	skin: Color3,
+	boot: Color3
+): ({ [string]: Motor6D }, { [string]: CFrame })
+	local hipX = sign * 0.56
+	local upper = makePart(`{side}UpperLeg`, Vector3.new(0.86, 1.55, 0.86), skin, Enum.Material.SmoothPlastic, parent)
+	upper.CFrame = CFrame.new(hipX, 2.1, 0)
+	local lower = makePart(`{side}LowerLeg`, Vector3.new(0.76, 1.42, 0.76), skin, Enum.Material.SmoothPlastic, parent)
+	lower.CFrame = CFrame.new(hipX, 0.66, 0)
+	local foot = makePart(`{side}Foot`, Vector3.new(0.82, 0.44, 1.3), boot, Enum.Material.Leather, parent)
+	foot.CFrame = CFrame.new(hipX, -0.28, -0.22)
+
+	local joints: { [string]: Motor6D } = {}
+	local c0s: { [string]: CFrame } = {}
+
+	local hip, hipC0 = weldJoint(`{side}Hip`, torso, upper, CFrame.new(hipX, 2.86, 0), parent)
+	joints[`{side}Hip`] = hip
+	c0s[`{side}Hip`] = hipC0
+
+	local knee, kneeC0 = weldJoint(`{side}Knee`, upper, lower, CFrame.new(hipX, 1.36, 0), parent)
+	joints[`{side}Knee`] = knee
+	c0s[`{side}Knee`] = kneeC0
+
+	local ankle, ankleC0 = weldJoint(`{side}Ankle`, lower, foot, CFrame.new(hipX, -0.02, 0), parent)
+	joints[`{side}Ankle`] = ankle
+	c0s[`{side}Ankle`] = ankleC0
+
+	return joints, c0s
+end
+
+function BoxerFactory.build(
+	name: string,
+	corner: "Red" | "Blue",
+	seed: number?,
+	parent: Instance?,
+	ownerUserId: number?
+): Rig
+	local model = Instance.new("Model")
+	model.Name = `Boxer_{name}`
+	model:SetAttribute("BoxerRig", true)
+	-- Tags the rig to the player who controls it so the client can tell which
+	-- boxer to follow with the camera.
+	if ownerUserId then
+		model:SetAttribute("OwnerUserId", ownerUserId)
+	end
+
+	local rng = Random.new(seed or math.random(1, 1_000_000))
+	local skin = SKINS[rng:NextInteger(1, #SKINS)]
+	local trunks = if corner == "Red" then Config.Palette.redCorner else Config.Palette.blueCorner
+	local trim = if corner == "Red" then Color3.fromRGB(245, 232, 220) else Color3.fromRGB(236, 240, 250)
+	local glove = if corner == "Red" then Color3.fromRGB(150, 34, 30) else Color3.fromRGB(32, 66, 124)
+	local boot = Color3.fromRGB(28, 28, 32)
+
+	local root = makePart("HumanoidRootPart", Vector3.new(2, 2, 1), Color3.new(0.3, 0.3, 0.3), Enum.Material.SmoothPlastic, model)
+	root.CFrame = CFrame.new(0, 3.1, 0)
+	root.Transparency = 1
+
+	local pelvis = makePart("LowerTorso", Vector3.new(1.92, 1.05, 1.02), trunks, Enum.Material.Fabric, model)
+	pelvis.CFrame = CFrame.new(0, 2.9, 0)
+
+	local torso = makePart("UpperTorso", Vector3.new(2.05, 1.5, 1.12), skin, Enum.Material.SmoothPlastic, model)
+	torso.CFrame = CFrame.new(0, 4.05, 0)
+
+	local head = makePart("Head", Vector3.new(1.42, 1.55, 1.38), skin, Enum.Material.SmoothPlastic, model)
+	head.CFrame = CFrame.new(0, 5.35, 0)
+
+	local joints: { [string]: Motor6D } = {}
+	local c0s: { [string]: CFrame } = {}
+
+	local rootJoint, rootC0 = weldJoint("RootJoint", root, pelvis, CFrame.new(0, 3.05, 0), model)
+	joints.RootJoint = rootJoint
+	c0s.RootJoint = rootC0
+
+	local waist, waistC0 = weldJoint("Waist", pelvis, torso, CFrame.new(0, 3.4, 0), model)
+	joints.Waist = waist
+	c0s.Waist = waistC0
+
+	local neck, neckC0 = weldJoint("Neck", torso, head, CFrame.new(0, 4.78, 0), model)
+	joints.Neck = neck
+	c0s.Neck = neckC0
+
+	local leftArmJoints, leftArmC0 = buildArm(model, "Left", -1, torso, skin, glove)
+	local rightArmJoints, rightArmC0 = buildArm(model, "Right", 1, torso, skin, glove)
+	local leftLegJoints, leftLegC0 = buildLeg(model, "Left", -1, pelvis, skin, boot)
+	local rightLegJoints, rightLegC0 = buildLeg(model, "Right", 1, pelvis, skin, boot)
+
+	for joint, motor in leftArmJoints do
+		joints[joint] = motor
+	end
+	for joint, motor in rightArmJoints do
+		joints[joint] = motor
+	end
+	for joint, motor in leftLegJoints do
+		joints[joint] = motor
+	end
+	for joint, motor in rightLegJoints do
+		joints[joint] = motor
+	end
+	for joint, c0 in leftArmC0 do
+		c0s[joint] = c0
+	end
+	for joint, c0 in rightArmC0 do
+		c0s[joint] = c0
+	end
+	for joint, c0 in leftLegC0 do
+		c0s[joint] = c0
+	end
+	for joint, c0 in rightLegC0 do
+		c0s[joint] = c0
+	end
+
+	-- Trunks: waistband, side stripes and a belt so the corner colours read at
+	-- a distance in third person.
+	local waistband = makePart("Waistband", Vector3.new(2.0, 0.3, 1.1), trim, Enum.Material.Fabric, model)
+	waistband.CFrame = CFrame.new(0, 3.42, 0)
+	local bandWeld = Instance.new("WeldConstraint")
+	bandWeld.Part0 = waistband
+	bandWeld.Part1 = pelvis
+	bandWeld.Parent = waistband
+
+	local belt = makePart("Belt", Vector3.new(2.02, 0.16, 1.08), Config.Palette.gold, Enum.Material.Metal, model)
+	belt.CFrame = CFrame.new(0, 3.5, 0)
+	local beltWeld = Instance.new("WeldConstraint")
+	beltWeld.Part0 = belt
+	beltWeld.Part1 = pelvis
+	beltWeld.Parent = belt
+
+	-- Headguard: a thin band across the brow keeps the silhouette boxer-like
+	-- without hiding the face.
+	local guardBand = makePart("Headguard", Vector3.new(1.5, 0.3, 1.46), glove, Enum.Material.Leather, model)
+	guardBand.CFrame = CFrame.new(0, 5.78, 0)
+	local guardWeld = Instance.new("WeldConstraint")
+	guardWeld.Part0 = guardBand
+	guardWeld.Part1 = head
+	guardWeld.Parent = guardBand
+
+	-- Name tag.
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "NameTag"
+	billboard.Size = UDim2.fromOffset(180, 34)
+	billboard.StudsOffsetWorldSpace = Vector3.new(0, 1.45, 0)
+	billboard.AlwaysOnTop = true
+	billboard.MaxDistance = 90
+	billboard.Parent = head
+
+	local label = Instance.new("TextLabel")
+	label.Size = UDim2.fromScale(1, 1)
+	label.BackgroundTransparency = 1
+	label.FontFace = Font.new("rbxasset://fonts/families/Oswald.json", Enum.FontWeight.Bold)
+	label.Text = string.upper(name)
+	label.TextScaled = true
+	label.TextColor3 = trim
+	label.TextStrokeTransparency = 0.4
+	label.TextStrokeColor3 = Color3.new(0, 0, 0)
+	label.Parent = billboard
+
+	-- A Humanoid is useful for nameplate scaling and future ragdoll work, but
+	-- bots are moved manually, so it is configured to stay out of the way.
+	local humanoid = Instance.new("Humanoid")
+	humanoid.DisplayName = name
+	humanoid.HipHeight = 0
+	humanoid.WalkSpeed = 0
+	humanoid.PlatformStand = true
+	humanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+	humanoid.Parent = model
+	humanoid:SetStateEnabled(Enum.HumanoidStateType.Dead, false)
+
+	local animator = Instance.new("Animator")
+	animator.Parent = humanoid
+
+	model.PrimaryPart = root
+	if parent then
+		model.Parent = parent
+	end
+
+	return {
+		model = model,
+		humanoid = humanoid,
+		root = root,
+		joints = joints,
+		c0 = c0s,
+		rigType = "Boxer",
+	}
+end
+
+-- Put a rig at a spot, facing a target point.
+function BoxerFactory.place(rig: Rig, position: Vector3, face: Vector3)
+	local look = CFrame.lookAt(position, Vector3.new(face.X, position.Y, face.Z))
+	rig.model:PivotTo(look)
+end
+
+-- Drop the rig (used on KO so the boxer lies on the canvas rather than
+-- standing up through it). Purely visual; combat state is authoritative.
+function BoxerFactory.setAnchored(rig: Rig, anchored: boolean)
+	for _, part in rig.model:GetDescendants() do
+		if part:IsA("BasePart") then
+			part.Anchored = anchored
+		end
+	end
+end
+
+return BoxerFactory
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="20">
+          <Properties>
+            <string name="Name">Match</string>
+            <string name="Source"><![CDATA[--!strict
+-- Authoritative match controller.
+--
+-- Owns everything a match needs: the queue, pairings, rounds, the clock,
+-- per-fighter combat state, hit resolution, the bot brain, and snapshot
+-- replication to the client. Clients only ever send intents (punch, block,
+-- dodge, queue). Nothing they send is trusted beyond validation here.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+local Shared = ReplicatedStorage.Shared
+local Config = require(Shared.Config)
+local Combat = require(Shared.CombatCore)
+local AI = require(Shared.AIBrain)
+local Net = require(Shared.Net)
+local Types = require(Shared.Types)
+
+local Arena = require(script.Parent.Arena)
+local BoxerFactory = require(script.Parent.BoxerFactory)
+local PoseAnimator = require(script.Parent.PoseAnimator)
+
+local Match = {} :: any
+Match.__index = Match
+
+export type MatchInstance = {
+	mode: "PvP" | "AI",
+	fighters: { Fighter },
+	phase: Types.Phase,
+	round: number,
+	redScore: number,
+	blueScore: number,
+	clock: number,
+	countdown: number,
+	phaseUntil: number,
+	banner: string?,
+	bannerDetail: string?,
+	difficulty: string,
+	finished: boolean,
+	broadcastFighters: boolean,
+	attachBot: (self: MatchInstance, fighter: Fighter, difficulty: string?) -> any,
+	opponentOf: (self: MatchInstance, fighter: Fighter) -> any,
+	setPhase: (self: MatchInstance, phase: Types.Phase, duration: number, banner: string?, detail: string?) -> any,
+	startRound: (self: MatchInstance) -> any,
+	beginFight: (self: MatchInstance) -> any,
+	emit: (self: MatchInstance, kind: string, data: { [string]: any }) -> any,
+	resolveHit: (self: MatchInstance, attacker: Fighter, defender: Fighter, attackId: Config.AttackId) -> any,
+	checkAttackConnections: (self: MatchInstance, attacker: Fighter, defender: Fighter) -> any,
+	tryAttack: (self: MatchInstance, fighter: Fighter, attackId: string) -> any,
+	tryBlock: (self: MatchInstance, fighter: Fighter, blocking: boolean) -> any,
+	tryDodge: (self: MatchInstance, fighter: Fighter, dir: number) -> any,
+	updateAttack: (self: MatchInstance, fighter: Fighter) -> any,
+	updateMovement: (self: MatchInstance, dt: number, fighter: Fighter) -> any,
+	separateFighters: (self: MatchInstance) -> any,
+	updateBot: (self: MatchInstance, fighter: Fighter, opponent: Fighter, dt: number) -> any,
+	fighterInfo: (self: MatchInstance, fighter: Fighter) -> any,
+	snapshotFor: (self: MatchInstance, player: Player?) -> any,
+	endRound: (self: MatchInstance, winner: Fighter?, reason: string?) -> any,
+	finish: (self: MatchInstance) -> any,
+	update: (self: MatchInstance, dt: number) -> any,
+	broadcast: (self: MatchInstance, player: Player?) -> any,
+	sendSnapshotTo: (self: MatchInstance, player: Player) -> any,
+}
+
+
+local MATCH = Config.Match
+local BOT_NAME = "RING BOT"
+
+export type Fighter = {
+	id: string,
+	displayName: string,
+	corner: Types.Corner,
+	player: Player?,
+	isBot: boolean,
+	state: Combat.FighterState,
+	rig: BoxerFactory.Rig?, 
+	animator: PoseAnimator.PoseDriver?,
+	character: Model?,
+	botBrain: AI.Brain?,
+	botProfile: AI.Profile?,
+	botTarget: Vector3?,
+	botStrafe: number,
+	lastSeenAttackSerial: number,
+	attackSerial: number,
+	attackId: string?,
+	attackPhase: "windup" | "active" | "recovery" | nil,
+	attackStartedAt: number,
+	attackResolved: boolean,
+	blockHeld: boolean,
+	inputMove: Vector3,
+	inputSprint: boolean,
+	dodgeDir: number,
+	lastPos: Vector3,
+}
+
+local arenaRoot: Instance = nil :: any
+local arenaY = 0
+local ringRadius = 0
+
+local currentMatch: MatchInstance? = nil
+
+local queuePvP: { Player } = {}
+
+-- ---------------------------------------------------------------- helpers
+
+local function now(): number
+	return os.clock()
+end
+
+-- ------------------------------------------------------- avatar stow
+
+-- The body in the ring is a purpose-built boxer rig, not the player's avatar.
+-- The avatar is parked out of sight for the length of the bout so nobody sees a
+-- second idle character on the canvas.
+--
+-- It walks on a hidden platform rather than being anchored: an anchored root
+-- stops the Humanoid reporting MoveDirection, and that property is what feeds
+-- the movement remote. Down here it keeps full control while staying invisible.
+type Stash = { cframe: CFrame }
+
+local stashed: { [Player]: Stash } = {}
+local STASH_Y = -220
+local STASH_CFRAME = CFrame.new(0, STASH_Y + 3, 0)
+
+local function stashPlatform(): BasePart
+	local arena = Workspace:FindFirstChild("KnockoutRing")
+	if arena then
+		local existing = arena:FindFirstChild("Staging")
+		if existing and existing:IsA("BasePart") then
+			return existing
+		end
+	end
+	local floor = Instance.new("Part")
+	floor.Name = "Staging"
+	floor.Size = Vector3.new(400, 2, 400)
+	floor.CFrame = CFrame.new(0, STASH_Y, 0)
+	floor.Anchored = true
+	floor.CanCollide = true
+	floor.CanQuery = false
+	floor.CanTouch = false
+	floor.Transparency = 1
+	floor.Parent = arena or Workspace
+	return floor
+end
+
+local function rootOf(player: Player): BasePart?
+	local character = player.Character
+	if not character then
+		return nil
+	end
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RootPart then
+		return humanoid.RootPart
+	end
+	return character.PrimaryPart
+end
+
+local function stowAvatar(player: Player)
+	if stashed[player] then
+		return
+	end
+	local root = rootOf(player)
+	if not root then
+		return
+	end
+	stashPlatform()
+	stashed[player] = { cframe = root.CFrame }
+	root.AssemblyLinearVelocity = Vector3.zero
+	root.CFrame = STASH_CFRAME
+end
+
+-- Where a player stands when they are not fighting.
+local function lobbyPosition(player: Player): CFrame
+	local arena = Workspace:FindFirstChild("KnockoutRing")
+	local spawn = arena and arena:FindFirstChild("LobbySpawn")
+	if spawn and spawn:IsA("BasePart") then
+		return spawn.CFrame + Vector3.new(0, 4, 0)
+	end
+	return CFrame.new(0, arenaY + 4, ringRadius + 22)
+end
+
+local function restoreAvatar(player: Player)
+	local stash = stashed[player]
+	if not stash then
+		return
+	end
+	stashed[player] = nil
+	local root = rootOf(player)
+	if root then
+		-- Only put them back where they stood if that spot is still in the
+		-- arena; otherwise send them to the lobby spawn.
+		local home = stash.cframe
+		if home.Position.Y < arenaY - 8 or home.Position.Y > arenaY + 60 then
+			home = lobbyPosition(player)
+		end
+		root.CFrame = home
+	end
+end
+
+-- If a stowed avatar walks off the staging floor, put it back. Cheap enough to
+-- check on the match tick.
+local function policeStash()
+	-- A player whose character had not loaded when the bout started still needs
+	-- parking, so retry any fighter who is not stashed yet.
+	local match = currentMatch
+	if match then
+		for _, fighter in match.fighters do
+			local player = fighter.player
+			if player and not stashed[player] and rootOf(player) then
+				stowAvatar(player)
+			end
+		end
+	end
+	for player in stashed do
+		local root = rootOf(player)
+		if not root then
+			continue
+		end
+		if math.abs(root.Position.Y - STASH_CFRAME.Y) > 60 then
+			root.AssemblyLinearVelocity = Vector3.zero
+			root.CFrame = STASH_CFRAME
+		end
+	end
+end
+
+local function roundStartPosition(corner: Types.Corner): Vector3
+	local z = if corner == "Red" then 1 else -1
+	return Vector3.new(0, arenaY + 0.4, z * (MATCH.spawnGap / 2))
+end
+
+local function facePoint(corner: Types.Corner): Vector3
+	local z = if corner == "Red" then -1 else 1
+	return Vector3.new(0, arenaY, z * 10)
+end
+
+local function clampToRing(position: Vector3): Vector3
+	local flat = Vector3.new(position.X, 0, position.Z)
+	local limit = ringRadius - 1.6
+	if flat.Magnitude > limit then
+		flat = flat.Unit * limit
+	end
+	return Vector3.new(flat.X, position.Y, flat.Z)
+end
+
+local function fighterOfPlayer(f: { Fighter }, player: Player): Fighter?
+	for _, fighter in f do
+		if fighter.player == player then
+			return fighter
+		end
+	end
+	return nil
+end
+
+local function attackFor(attackId: string): Config.AttackId
+	local ids: { string } = { "Jab", "Cross", "Hook", "Uppercut" }
+	for _, id in ids do
+		if id == attackId then
+			return id :: Config.AttackId
+		end
+	end
+	return "Jab"
+end
+
+-- ------------------------------------------------------------------ fighter
+
+local function createFighter(id: string, name: string, corner: Types.Corner, player: Player?): Fighter
+	local fighter: Fighter = {
+		id = id,
+		displayName = name,
+		corner = corner,
+		player = player,
+		isBot = player == nil,
+		state = Combat.newFighter(),
+		rig = nil,
+		animator = nil,
+		character = nil,
+		botBrain = nil,
+		botProfile = nil,
+		botTarget = nil,
+		botStrafe = 1,
+		lastSeenAttackSerial = 0,
+		attackSerial = 0,
+		attackId = nil,
+		attackPhase = nil,
+		attackStartedAt = 0,
+		attackResolved = false,
+		blockHeld = false,
+		inputMove = Vector3.zero,
+		inputSprint = false,
+		dodgeDir = 1,
+		lastPos = Vector3.zero,
+	}
+	return fighter
+end
+
+local function spawnRig(fighter: Fighter)
+	local ownerId = if fighter.player then fighter.player.UserId else nil
+	if fighter.player then
+		stowAvatar(fighter.player)
+	end
+	local rig = BoxerFactory.build(fighter.displayName, fighter.corner, nil, arenaRoot, ownerId)
+	BoxerFactory.place(rig, roundStartPosition(fighter.corner), facePoint(fighter.corner))
+	fighter.rig = rig
+	local driver = PoseAnimator.new(rig)
+	driver:start()
+	fighter.animator = driver
+	fighter.lastPos = rig.root.Position
+end
+
+local function destroyRig(fighter: Fighter)
+	if fighter.player then
+		restoreAvatar(fighter.player)
+	end
+	if fighter.animator then
+		fighter.animator:stop()
+		fighter.animator = nil
+	end
+	if fighter.rig then
+		fighter.rig.model:Destroy()
+		fighter.rig = nil
+	end
+end
+
+local function setSlot(fighter: Fighter, slot: PoseAnimator.Slot, duration: number, opts: { attack: string?, severity: number?, dodgeDir: number? }?)
+	if fighter.animator then
+		PoseAnimator.setSlot(fighter.animator, slot, duration, opts)
+	end
+end
+
+local function moveRig(fighter: Fighter, delta: Vector3)
+	local rig = fighter.rig
+	if not rig then
+		return
+	end
+	local target = clampToRing(rig.root.Position + delta)
+	rig.model:PivotTo(CFrame.new(target) * (rig.model:GetPivot().Rotation))
+end
+
+local function faceOpponent(fighter: Fighter, opponent: Fighter?)
+	if not fighter.rig or not opponent or not opponent.rig then
+		return
+	end
+	local myPos = fighter.rig.root.Position
+	local theirPos = opponent.rig.root.Position
+	local flat = Vector3.new(theirPos.X - myPos.X, 0, theirPos.Z - myPos.Z)
+	if flat.Magnitude < 0.05 then
+		return
+	end
+	local current = fighter.rig.model:GetPivot()
+	local yaw = math.atan2(-flat.X, -flat.Z)
+	local target = CFrame.new(current.Position) * CFrame.Angles(0, yaw, 0)
+	fighter.rig.model:PivotTo(current:Lerp(target, 0.35))
+end
+
+-- --------------------------------------------------------------- match object
+
+function Match.new(mode: "PvP" | "AI", redPlayer: Player?, bluePlayer: Player?, difficulty: string?): MatchInstance
+	local self = setmetatable({}, Match) :: any
+
+	self.mode = mode
+	self.fighters = {} :: { Fighter }
+	self.phase = "Intro" :: Types.Phase
+	self.round = 1
+	self.redScore = 0
+	self.blueScore = 0
+	self.clock = MATCH.roundTime
+	self.countdown = MATCH.introTime
+	self.phaseUntil = now() + MATCH.introTime
+	self.banner = "ROUND 1"
+	self.bannerDetail = "TOUCH GLOVES"
+	self.difficulty = difficulty or "Contender"
+	self.finished = false
+
+	local red = createFighter("red", if redPlayer then redPlayer.DisplayName else BOT_NAME, "Red", redPlayer)
+	local blue = createFighter("blue", if bluePlayer then bluePlayer.DisplayName else BOT_NAME, "Blue", bluePlayer)
+	self.fighters = { red, blue }
+
+	spawnRig(red)
+	spawnRig(blue)
+
+	if not redPlayer then
+		Match.attachBot(self, red, difficulty)
+	end
+	if not bluePlayer then
+		Match.attachBot(self, blue, difficulty)
+	end
+
+	self.broadcastFighters = true
+	return self :: MatchInstance
+end
+
+function Match.attachBot(self: MatchInstance, fighter: Fighter, difficulty: string?)
+	local key = difficulty or self.difficulty
+	local profile: AI.Profile = (Config.Bots :: any)[key] or Config.Bots.Contender
+	fighter.botProfile = profile
+	fighter.botBrain = AI.Brain.new(profile, math.random(1, 999999))
+end
+
+function Match.opponentOf(self: MatchInstance, fighter: Fighter): Fighter?
+	for _, other in self.fighters do
+		if other ~= fighter then
+			return other
+		end
+	end
+	return nil
+end
+
+function Match.setPhase(self: MatchInstance, phase: Types.Phase, duration: number, banner: string?, detail: string?)
+	self.phase = phase
+	self.phaseUntil = now() + duration
+	self.banner = banner
+	self.bannerDetail = detail
+end
+
+function Match.startRound(self: MatchInstance)
+	self.clock = MATCH.roundTime
+	for _, fighter in self.fighters do
+		Combat.resetFighter(fighter.state)
+		fighter.attackId = nil
+		fighter.attackPhase = nil
+		fighter.attackResolved = false
+		fighter.blockHeld = false
+		fighter.dodgeDir = 1
+		fighter.botTarget = nil
+		setSlot(fighter, "Guard", 1)
+		if fighter.rig then
+			BoxerFactory.place(fighter.rig, roundStartPosition(fighter.corner), facePoint(fighter.corner))
+			fighter.rig.model:PivotTo(fighter.rig.model:GetPivot())
+		end
+	end
+	self:setPhase("Intro", MATCH.introTime, `ROUND {self.round}`, "TOUCH GLOVES")
+end
+
+function Match.beginFight(self: MatchInstance)
+	self:setPhase("Round", MATCH.roundTime, "FIGHT", nil)
+end
+
+-- ------------------------------------------------------------------ hits
+
+local function withinArc(attacker: Vector3, facing: Vector3, target: Vector3, range: number, arcDegrees: number): boolean
+	local delta = Vector3.new(target.X - attacker.X, 0, target.Z - attacker.Z)
+	local distance = delta.Magnitude
+	if distance > range then
+		return false
+	end
+	if distance < 0.2 then
+		return true
+	end
+	local dot = facing.Unit:Dot(delta.Unit)
+	local allowed = math.cos(math.rad(arcDegrees * 0.5))
+	return dot >= allowed
+end
+
+function Match.emit(self: MatchInstance, kind: string, data: { [string]: any })
+	local payload: Types.CombatEvent = table.clone(data)
+	payload.kind = kind
+	Net.combatEvent():FireAllClients(payload)
+end
+
+function Match.resolveHit(self: MatchInstance, attacker: Fighter, defender: Fighter, attackId: Config.AttackId)
+	local def = Config.attack(attackId)
+	local blocked = defender.state.blocking
+	local outcome = Combat.resolveHit(attacker.state, defender.state, attackId, now(), blocked)
+
+	if outcome.blocked then
+		setSlot(defender, "Block", 0.18)
+		self:emit("block", {
+			target = defender.id,
+			damage = outcome.damage,
+			guardBroken = outcome.guardBroken,
+			combo = outcome.combo,
+		})
+	else
+		setSlot(defender, if outcome.ko then "KO" else "Hit", 0.4, { severity = math.min(1.4, def.damage / 12) })
+		self:emit("hit", {
+			target = defender.id,
+			attacker = attacker.id,
+			damage = outcome.damage,
+			combo = outcome.combo,
+			ko = outcome.ko,
+			attack = attackId,
+			blocked = false,
+			shake = def.shake,
+		})
+	end
+
+	if outcome.guardBroken then
+		self:emit("guardBreak", { target = defender.id })
+		setSlot(defender, "Stun", MATCH.guardBreakStun)
+	end
+
+	-- Knockback, scaled so a corner hit does not launch a boxer out of the ring.
+	if defender.rig and attacker.rig then
+		local dir = defender.rig.root.Position - attacker.rig.root.Position
+		dir = Vector3.new(dir.X, 0, dir.Z)
+		if dir.Magnitude > 0.01 then
+			local push = dir.Unit * math.min(outcome.knockback, 10) * 0.1
+			moveRig(defender, push)
+		end
+	end
+
+	if outcome.ko then
+		self:endRound(attacker)
+	end
+end
+
+function Match.checkAttackConnections(self: MatchInstance, attacker: Fighter, defender: Fighter)
+	local attackId = attacker.attackId
+	if not attackId then
+		return
+	end
+	local def = Config.attack(attackFor(attackId))
+	if attacker.attackPhase ~= "active" or attacker.attackResolved then
+		return
+	end
+	if not attacker.rig or not defender.rig then
+		return
+	end
+	local facing = attacker.rig.root.CFrame.LookVector
+	local target = defender.rig.root.Position
+	if withinArc(attacker.rig.root.Position, facing, target, def.range, def.arcDegrees) then
+		attacker.attackResolved = true
+		if Combat.isInvulnerable(defender.state, now()) then
+			self:emit("miss", { attacker = attacker.id, target = defender.id, reason = "dodge" })
+			return
+		end
+		self:resolveHit(attacker, defender, attackFor(attackId))
+	end
+end
+
+-- ------------------------------------------------------------------ actions
+
+function Match.tryAttack(self: MatchInstance, fighter: Fighter, attackId: string)
+	if self.phase ~= "Round" then
+		return
+	end
+	if fighter.state.ko then
+		return
+	end
+	local id = attackFor(attackId)
+	local ok, reason = Combat.beginAttack(fighter.state, id :: string, now())
+	if not ok then
+		self:emit("deny", { target = fighter.id, reason = reason or "attack" })
+		return
+	end
+
+	fighter.attackId = id :: string
+	fighter.attackSerial += 1
+	fighter.attackResolved = false
+	fighter.blockHeld = false
+	local start = now()
+	fighter.attackStartedAt = start
+	fighter.attackPhase = "windup"
+	-- Face the opponent the moment a punch starts so hits read correctly.
+	faceOpponent(fighter, self:opponentOf(fighter))
+	setSlot(fighter, (if id == "Jab" then "Jab" elseif id == "Cross" then "Cross" elseif id == "Hook" then "Hook" else "Uppercut") :: any, Combat.attackTotalTime(id :: string), {
+		attack = if id == "Cross" then "Right" elseif id == "Uppercut" then "Right" else "Left",
+	})
+	self:emit("swing", { attacker = fighter.id, attack = id, serial = fighter.attackSerial })
+end
+
+function Match.tryBlock(self: MatchInstance, fighter: Fighter, blocking: boolean)
+	if self.phase ~= "Round" then
+		return
+	end
+	if blocking then
+		if Combat.beginBlock(fighter.state, now()) then
+			fighter.blockHeld = true
+			setSlot(fighter, "Block", 0.2)
+		end
+	else
+		Combat.endBlock(fighter.state)
+		fighter.blockHeld = false
+	end
+end
+
+function Match.tryDodge(self: MatchInstance, fighter: Fighter, dir: number)
+	if self.phase ~= "Round" then
+		return
+	end
+	local result = Combat.beginDodge(fighter.state, now())
+	if result == "Started" then
+		fighter.dodgeDir = if dir < 0 then -1 else 1
+		setSlot(fighter, "Dodge", MATCH.dodgeDuration, { dodgeDir = fighter.dodgeDir })
+		self:emit("dodge", { target = fighter.id, dir = fighter.dodgeDir })
+	end
+end
+
+function Match.updateAttack(self: MatchInstance, fighter: Fighter)
+	local attackId = fighter.attackId
+	if not attackId then
+		return
+	end
+	local def = Config.attack(attackFor(attackId))
+	local elapsed = now() - fighter.attackStartedAt
+	local windupEnd = def.windup
+	local activeEnd = def.windup + def.active
+	local total = activeEnd + def.recovery
+
+	if elapsed >= total then
+		fighter.attackId = nil
+		fighter.attackPhase = nil
+		fighter.attackResolved = false
+		if fighter.blockHeld and not fighter.state.ko then
+			setSlot(fighter, "Block", 0.2)
+		elseif not fighter.state.ko then
+			setSlot(fighter, "Guard", 0.3)
+		end
+		return
+	end
+
+	local nextPhase: "windup" | "active" | "recovery"
+	if elapsed < windupEnd then
+		nextPhase = "windup"
+	elseif elapsed < activeEnd then
+		nextPhase = "active"
+	else
+		nextPhase = "recovery"
+	end
+
+	if nextPhase ~= fighter.attackPhase then
+		fighter.attackPhase = nextPhase
+		if nextPhase == "recovery" then
+			-- A whiffed active window is final.
+			fighter.attackResolved = true
+		end
+	end
+
+	-- Check the hit every frame of the active window, not just on entry, so a
+	-- punch that connects after the lunge lands still registers.
+	if nextPhase == "active" and not fighter.attackResolved then
+		local opponent = self:opponentOf(fighter)
+		if opponent then
+			self:checkAttackConnections(fighter, opponent)
+		end
+	end
+
+	-- A lunge that carries the attacker into range, capped so it never tunnels
+	-- through the defender.
+	if nextPhase == "active" and fighter.rig then
+		local opponent = self:opponentOf(fighter)
+		if opponent and opponent.rig and not fighter.attackResolved then
+			local flat = opponent.rig.root.Position - fighter.rig.root.Position
+			flat = Vector3.new(flat.X, 0, flat.Z)
+			if flat.Magnitude > def.range * 0.8 then
+				moveRig(fighter, flat.Unit * def.lunge * 0.08)
+			end
+		end
+	end
+end
+
+-- ------------------------------------------------------------------ movement
+
+local function moveIntentFor(fighter: Fighter): (Vector3, boolean)
+	if fighter.isBot then
+		local target = fighter.botTarget
+		if not target or not fighter.rig then
+			return Vector3.zero, false
+		end
+		local flat = Vector3.new(target.X - fighter.rig.root.Position.X, 0, target.Z - fighter.rig.root.Position.Z)
+		if flat.Magnitude < 0.3 then
+			return Vector3.zero, false
+		end
+		return flat.Unit, false
+	end
+	return fighter.inputMove, fighter.inputSprint
+end
+
+function Match.updateMovement(self: MatchInstance, dt: number, fighter: Fighter)
+	local state = fighter.state
+	if state.ko or not fighter.rig then
+		return
+	end
+	if now() < state.dodgeUntil then
+		local rig = fighter.rig
+		local sideways = rig.root.CFrame.RightVector * fighter.dodgeDir
+		local back = -rig.root.CFrame.LookVector
+		local dir = (sideways * 0.8 + back * 0.55).Unit
+		moveRig(fighter, dir * MATCH.dodgeSpeed * dt)
+		return
+	end
+
+	local driver = fighter.animator
+	if not driver then
+		return
+	end
+
+	local moveDir, sprint = moveIntentFor(fighter)
+	if moveDir.Magnitude < 0.05 then
+		driver:setMotion(0, 0)
+		return
+	end
+
+	if Combat.isBusy(state, now()) then
+		driver:setMotion(3, 0)
+		return
+	end
+
+	local speed = if state.blocking then MATCH.blockWalkSpeed
+		elseif sprint and state.stamina > 12 then MATCH.sprintSpeed
+		else MATCH.walkSpeed
+	if fighter.isBot and fighter.botProfile then
+		speed = math.min(speed, fighter.botProfile.speed)
+	end
+
+	local rig = fighter.rig
+	local flat = Vector3.new(moveDir.X, 0, moveDir.Z)
+	local strafe = rig.root.CFrame.RightVector:Dot(flat.Unit)
+	moveRig(fighter, flat.Unit * speed * dt)
+	driver:setMotion(flat.Magnitude * speed, strafe)
+end
+
+-- The fighters must not occupy the same spot, or punches read as misses
+-- because the arc check has no direction to work with.
+function Match.separateFighters(self: MatchInstance)
+	local a, b = self.fighters[1], self.fighters[2]
+	if not a or not b or not a.rig or not b.rig then
+		return
+	end
+	local delta = b.rig.root.Position - a.rig.root.Position
+	local flat = Vector3.new(delta.X, 0, delta.Z)
+	local distance = flat.Magnitude
+	local minDistance = 2.2
+	if distance < minDistance and distance > 0.001 then
+		local push = flat.Unit * (minDistance - distance) * 0.5
+		moveRig(a, -push)
+		moveRig(b, push)
+	end
+end
+
+-- ------------------------------------------------------------------ bot loop
+
+function Match.updateBot(self: MatchInstance, fighter: Fighter, opponent: Fighter, dt: number)
+	if self.phase ~= "Round" then
+		return
+	end
+	local brain = fighter.botBrain
+	local profile = fighter.botProfile
+	if not brain or not profile or not fighter.rig or not opponent.rig then
+		return
+	end
+
+	local myPos = fighter.rig.root.Position
+	local foePos = opponent.rig.root.Position
+	local distance = (Vector3.new(foePos.X, 0, foePos.Z) - Vector3.new(myPos.X, 0, myPos.Z)).Magnitude
+
+	local foeAttackTimeLeft = 0
+	if opponent.attackId and opponent.attackPhase then
+		local def = Config.attack(attackFor(opponent.attackId))
+		local elapsed = now() - opponent.attackStartedAt
+		foeAttackTimeLeft = math.max(0, (def.windup + def.active) - elapsed)
+	end
+
+	local blackboard: AI.Blackboard = {
+		now = now(),
+		dt = dt,
+		distance = distance,
+		myStamina = fighter.state.stamina,
+		myGuard = fighter.state.guard,
+		myHealth = fighter.state.health,
+		foeHealth = opponent.state.health,
+		foeBusyRemaining = math.max(0, opponent.state.busyUntil - now()),
+		foeStunned = now() < opponent.state.stunnedUntil,
+		foeBlocking = opponent.state.blocking,
+		foeAttack = opponent.attackId,
+		foeAttackTimeLeft = foeAttackTimeLeft,
+		foeAttackSerial = opponent.attackSerial,
+		edgeDistance = (ringRadius - 1.6) - Vector3.new(myPos.X, 0, myPos.Z).Magnitude,
+		myAttackReady = Combat.canAct(fighter.state, now()),
+		myDodgeReady = now() >= fighter.state.dodgeReadyAt,
+		canBlock = not fighter.state.ko,
+	}
+
+	local decision = AI.think(brain, blackboard)
+
+	if decision.attack then
+		if Combat.canAct(fighter.state, now()) and not fighter.state.ko then
+			self:tryAttack(fighter, decision.attack)
+		end
+	elseif decision.block then
+		if not fighter.state.blocking then
+			self:tryBlock(fighter, true)
+			task.delay(0.45, function()
+				if not fighter.botBrain then
+					return
+				end
+				if self.phase == "Round" then
+					self:tryBlock(fighter, false)
+				end
+			end)
+		end
+	elseif fighter.state.blocking and decision.note ~= "guard up" then
+		self:tryBlock(fighter, false)
+	end
+
+	if decision.note == "dodge" then
+		self:tryDodge(fighter, brain.strafeSign)
+	end
+
+	-- Movement target from the decision.
+	local toward = Vector3.new(foePos.X, 0, foePos.Z)
+	local away = Vector3.new(myPos.X, 0, myPos.Z)
+	local direction = (toward - away)
+	if direction.Magnitude > 0.01 then
+		direction = direction.Unit
+	end
+	local side = Vector3.new(-direction.Z, 0, direction.X) * decision.strafeSign
+
+	if decision.move == "Approach" then
+		fighter.botTarget = myPos + direction * 2.2
+	elseif decision.move == "Retreat" then
+		fighter.botTarget = myPos - direction * 3.5 + side * 1.2
+	elseif decision.move == "Strafe" then
+		fighter.botTarget = myPos + side * 3.2
+	else
+		fighter.botTarget = myPos
+	end
+
+	-- None of the bots should walk themselves out of the ring.
+	local desired = fighter.botTarget
+	if desired then
+		fighter.botTarget = clampToRing(desired)
+	end
+end
+
+-- ------------------------------------------------------------------ snapshot
+
+function Match.fighterInfo(self: MatchInstance, fighter: Fighter): Types.FighterInfo
+	return {
+		id = fighter.id,
+		name = fighter.displayName,
+		corner = fighter.corner,
+		health = fighter.state.health,
+		maxHealth = fighter.state.maxHealth,
+		stamina = fighter.state.stamina,
+		maxStamina = fighter.state.maxStamina,
+		guard = fighter.state.guard,
+		maxGuard = fighter.state.maxGuard,
+		blocking = fighter.state.blocking,
+		combo = fighter.state.combo,
+		isBot = fighter.isBot,
+		connected = if fighter.isBot then true else (fighter.player ~= nil and fighter.player.Parent ~= nil),
+	}
+end
+
+function Match.snapshotFor(self: MatchInstance, player: Player?): Types.Snapshot
+	local fighters: { Types.FighterInfo } = {}
+	local corner: Types.Corner? = nil
+	local you: string? = nil
+	for _, fighter in self.fighters do
+		table.insert(fighters, self:fighterInfo(fighter))
+		if player and fighter.player == player then
+			corner = fighter.corner
+			you = fighter.id
+		end
+	end
+
+	local countdown = 0
+	if self.phase == "Intro" or self.phase == "RoundEnd" then
+		countdown = math.max(0, self.phaseUntil - now())
+	end
+
+	return {
+		phase = self.phase,
+		round = self.round,
+		maxRounds = MATCH.maxRounds,
+		clock = math.max(0, self.clock),
+		countdown = countdown,
+		redScore = self.redScore,
+		blueScore = self.blueScore,
+		redId = self.fighters[1] and self.fighters[1].id,
+		blueId = self.fighters[2] and self.fighters[2].id,
+		fighters = fighters,
+		you = you,
+		corner = corner,
+		banner = self.banner,
+		bannerDetail = self.bannerDetail,
+		queueSize = 0,
+		cameraMode = if self.phase == "Intro" then "Cinematic" elseif player and corner == "Blue" then "ThirdPerson" else "ThirdPerson",
+	}
+end
+
+-- ------------------------------------------------------------------ rounds
+
+function Match.endRound(self: MatchInstance, winner: Fighter?, reason: string?)
+	if self.phase ~= "Round" then
+		return
+	end
+
+	if winner then
+		if winner.corner == "Red" then
+			self.redScore += 1
+		else
+			self.blueScore += 1
+		end
+	else
+		-- Time out: whoever has more health takes the round.
+		local a, b = self.fighters[1], self.fighters[2]
+		if a and b then
+			if Combat.healthFraction(a.state) > Combat.healthFraction(b.state) then
+				self.redScore += 1
+				winner = a
+			elseif Combat.healthFraction(b.state) > Combat.healthFraction(a.state) then
+				self.blueScore += 1
+				winner = b
+			end
+		end
+	end
+
+	for _, fighter in self.fighters do
+		if fighter.state.ko then
+			setSlot(fighter, "KO", 2)
+		elseif fighter == winner then
+			setSlot(fighter, "Victory", 2)
+		end
+	end
+
+	local winnerName = if winner then winner.displayName else "NOBODY"
+	self:emit("roundEnd", { winner = winner and winner.id, score = { self.redScore, self.blueScore } })
+
+	local matchOver = self.redScore >= MATCH.roundsToWin or self.blueScore >= MATCH.roundsToWin or self.round >= MATCH.maxRounds
+	if matchOver then
+		self:setPhase("MatchEnd", 6, string.upper(`{winnerName} WINS`), `{self.redScore} — {self.blueScore}`)
+	else
+		self:setPhase("RoundEnd", MATCH.betweenRounds, `{winnerName} TAKES ROUND {self.round}`, string.upper(reason or "NEXT ROUND"))
+	end
+end
+
+function Match.finish(self: MatchInstance)
+	self.finished = true
+	for _, fighter in self.fighters do
+		destroyRig(fighter)
+	end
+	if currentMatch == self then
+		currentMatch = nil
+	end
+end
+
+-- ------------------------------------------------------------------ tick
+
+function Match.update(self: MatchInstance, dt: number)
+	local phase = self.phase
+	local clockNow = now()
+
+	if phase == "Intro" then
+		self.countdown = math.max(0, self.phaseUntil - clockNow)
+		if clockNow >= self.phaseUntil then
+			self:beginFight()
+		end
+	elseif phase == "Round" then
+		self.clock -= dt
+		if self.clock <= 0 then
+			self.clock = 0
+			self:endRound(nil, "TIME")
+		end
+	elseif phase == "RoundEnd" then
+		self.countdown = math.max(0, self.phaseUntil - clockNow)
+		if clockNow >= self.phaseUntil then
+			self.round += 1
+			self:startRound()
+		end
+	elseif phase == "MatchEnd" then
+		self.countdown = math.max(0, self.phaseUntil - clockNow)
+		if clockNow >= self.phaseUntil then
+			self:finish()
+		end
+		return
+	end
+
+	local red = self.fighters[1]
+	local blue = self.fighters[2]
+	if not red or not blue then
+		return
+	end
+
+	if self.phase == "Round" then
+		for _, fighter in self.fighters do
+			Combat.tick(fighter.state, now(), dt)
+			if fighter.state.ko and fighter.animator then
+				-- Hold the toppled pose.
+			end
+		end
+
+		self:updateBot(red, blue, dt)
+		self:updateBot(blue, red, dt)
+	end
+
+	for _, fighter in self.fighters do
+		self:updateAttack(fighter)
+		self:updateMovement(dt, fighter)
+		if fighter.rig then
+			faceOpponent(fighter, self:opponentOf(fighter))
+			fighter.lastPos = fighter.rig.root.Position
+		end
+		if fighter.state.ko and fighter.attackId then
+			fighter.attackId = nil
+			fighter.attackPhase = nil
+		end
+	end
+
+	self:separateFighters()
+	policeStash()
+end
+
+-- ------------------------------------------------------------------ public
+
+function Match.broadcast(self: MatchInstance, player: Player?)
+	local snapshot = self:snapshotFor(player)
+	Net.snapshot():FireClient(player or Players, snapshot)
+end
+
+function Match.sendSnapshotTo(self: MatchInstance, player: Player)
+	Net.snapshot():FireClient(player, self:snapshotFor(player))
+end
+
+-- ------------------------------------------------------------------ wiring
+
+local function broadcastLobbyState(player: Player?)
+	local snapshot: Types.Snapshot = {
+		phase = "Lobby",
+		round = 0,
+		maxRounds = MATCH.maxRounds,
+		clock = 0,
+		countdown = 0,
+		redScore = 0,
+		blueScore = 0,
+		fighters = {},
+		you = nil,
+		corner = nil,
+		banner = "KNOCKOUT RING",
+		bannerDetail = nil,
+		queueSize = #queuePvP,
+		cameraMode = "ThirdPerson",
+	}
+	Net.snapshot():FireClient(player or Players, snapshot)
+end
+
+local function tick()
+	local dt = RunService.Heartbeat:Wait()
+	dt = math.min(dt, 0.1)
+	if currentMatch then
+		currentMatch:update(dt)
+		for _, player in Players:GetPlayers() do
+			local snapshot = currentMatch:snapshotFor(player)
+			snapshot.queueSize = #queuePvP
+			Net.snapshot():FireClient(player, snapshot)
+		end
+	else
+		for _, player in Players:GetPlayers() do
+			broadcastLobbyState(player)
+		end
+	end
+end
+
+local function startMatch(mode: "PvP" | "AI", a: Player?, b: Player?, difficulty: string?)
+	if currentMatch then
+		return
+	end
+	local created = Match.new(mode, a, b, difficulty)
+	currentMatch = created
+	for _, player in Players:GetPlayers() do
+		Net.snapshot():FireClient(player, created.snapshotFor(created, player))
+	end
+end
+
+local function onQueue(player: Player, mode: string, difficulty: string?)
+	if currentMatch then
+		return
+	end
+	if mode == "AI" then
+		startMatch("AI", player, nil, difficulty)
+		return
+	end
+	if table.find(queuePvP, player) then
+		return
+	end
+	table.insert(queuePvP, player)
+	if #queuePvP >= 2 then
+		local a = table.remove(queuePvP, 1)
+		local b = table.remove(queuePvP, 1)
+		if a and b then
+			startMatch("PvP", a, b)
+		end
+	end
+end
+
+local function onCancelQueue(player: Player)
+	local index = table.find(queuePvP, player)
+	if index then
+		table.remove(queuePvP, index)
+	end
+end
+
+function Match.start()
+	Net.ensureCreated()
+	arenaRoot, arenaY, ringRadius = Arena.build()
+
+	Net.requestQueue().OnServerEvent:Connect(function(player: Player, mode: unknown, difficulty: unknown)
+		if type(mode) ~= "string" then
+			return
+		end
+		local diff = if type(difficulty) == "string" then difficulty else "Contender"
+		onQueue(player, mode, diff)
+	end)
+
+	Net.requestCancelQueue().OnServerEvent:Connect(function(player: Player)
+		onCancelQueue(player)
+	end)
+
+	Net.requestAttack().OnServerEvent:Connect(function(player: Player, attackId: unknown)
+		local match = currentMatch
+		if not match then
+			return
+		end
+		if type(attackId) ~= "string" then
+			return
+		end
+		local fighter = fighterOfPlayer(match.fighters, player)
+		if fighter then
+			match:tryAttack(fighter, attackId)
+		end
+	end)
+
+	Net.requestBlock().OnServerEvent:Connect(function(player: Player, blocking: unknown)
+		local match = currentMatch
+		if not match then
+			return
+		end
+		local fighter = fighterOfPlayer(match.fighters, player)
+		if fighter then
+			match:tryBlock(fighter, blocking == true)
+		end
+	end)
+
+	Net.requestDodge().OnServerEvent:Connect(function(player: Player, dir: unknown)
+		local match = currentMatch
+		if not match then
+			return
+		end
+		local fighter = fighterOfPlayer(match.fighters, player)
+		if fighter then
+			match:tryDodge(fighter, if type(dir) == "number" then dir else 1)
+		end
+	end)
+
+	Net.requestMove().OnServerEvent:Connect(function(player: Player, direction: unknown, sprint: unknown)
+		local match = currentMatch
+		if not match or match.phase ~= "Round" then
+			return
+		end
+		local fighter = fighterOfPlayer(match.fighters, player)
+		if not fighter then
+			return
+		end
+		if typeof(direction) == "Vector3" then
+			-- Keep the intent horizontal and unit-length: the server owns speed.
+			local flat = Vector3.new(direction.X, 0, direction.Z)
+			fighter.inputMove = if flat.Magnitude > 0.001 then flat.Unit * math.min(flat.Magnitude, 1) else Vector3.zero
+		else
+			fighter.inputMove = Vector3.zero
+		end
+		fighter.inputSprint = sprint == true
+	end)
+
+	Net.setCameraMode().OnServerEvent:Connect(function(player: Player, mode: unknown)
+		if type(mode) ~= "string" then
+			return
+		end
+		Net.setCameraMode():FireClient(player, mode)
+	end)
+
+	Players.PlayerRemoving:Connect(function(player: Player)
+		stashed[player] = nil
+		onCancelQueue(player)
+		local match = currentMatch
+		if not match then
+			return
+		end
+		local fighter = fighterOfPlayer(match.fighters, player)
+		if fighter then
+			-- Treat a leaver as a KO for the opponent.
+			local opponent = match:opponentOf(fighter)
+			fighter.state.ko = true
+			if opponent then
+				match:endRound(opponent, "FORFEIT")
+			end
+		end
+	end)
+
+	Players.PlayerAdded:Connect(function(player: Player)
+		broadcastLobbyState(player)
+		player.CharacterAdded:Connect(function()
+			local match = currentMatch
+			if match and fighterOfPlayer(match.fighters, player) then
+				-- Give the character a frame to finish assembling first.
+				task.defer(stowAvatar, player)
+			end
+		end)
+	end)
+
+	for _, player in Players:GetPlayers() do
+		player.CharacterAdded:Connect(function()
+			local match = currentMatch
+			if match and fighterOfPlayer(match.fighters, player) then
+				task.defer(stowAvatar, player)
+			end
+		end)
+	end
+
+	task.spawn(tick)
+end
+
+return Match
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="ModuleScript" referent="21">
+          <Properties>
+            <string name="Name">PoseAnimator</string>
+            <string name="Source"><![CDATA[--!strict
+-- Server-side pose driver for every boxer in the ring.
+--
+-- Two animation layers, in priority order:
+--   1. Mixamo tracks. If Config.Animations[slot] is a non-empty id, that
+--      AnimationTrack is played and the pose layer steps aside, because the
+--      Animator and Motor6D.Transform both write to the same joints.
+--   2. Procedural poses from AnimationLibrary. Always available, so the game
+--      is fully playable on a fresh place with zero uploaded assets.
+--
+-- The pose layer crossfades between states so a jab resolves back into the
+-- stance without a hard snap.
+
+local RunService = game:GetService("RunService")
+
+local Shared = game:GetService("ReplicatedStorage").Shared
+local Config = require(Shared.Config)
+local Library = require(Shared.AnimationLibrary)
+local Poser = require(Shared.Poser)
+
+export type Slot =
+	"Idle"
+	| "Guard"
+	| "Jab"
+	| "Cross"
+	| "Hook"
+	| "Uppercut"
+	| "Block"
+	| "Dodge"
+	| "Hit"
+	| "KO"
+	| "Victory"
+	| "Intro"
+	| "Stun"
+
+export type Rig = {
+	model: Model,
+	humanoid: Humanoid,
+	root: BasePart,
+	joints: { [string]: Motor6D },
+	c0: { [string]: CFrame },
+	rigType: "R6" | "R15" | "Boxer",
+}
+
+local PoseAnimator = {}
+PoseAnimator.__index = PoseAnimator
+
+export type PoseDriver = typeof(setmetatable(
+	{} :: {
+		rig: Rig,
+		blend: number,
+		slot: Slot,
+		startedAt: number,
+		duration: number,
+		attackSide: string?,
+		severity: number,
+		dodgeDir: number,
+		time: number,
+		track: AnimationTrack?,
+		trackSlot: Slot?,
+		animator: Animator?,
+		stepConnection: RBXScriptConnection?,
+		mixamoBusyUntil: number,
+		movingSpeed: number,
+		strafe: number,
+		enabled: boolean,
+	},
+	PoseAnimator
+))
+
+-- Wipe every joint back to its rest pose. Used when a fighter leaves the ring
+-- so nobody keeps the boxer stance in the lobby.
+function PoseAnimator.rest(rig: Rig)
+	for _, motor in rig.joints do
+		motor.Transform = CFrame.identity
+	end
+end
+
+function PoseAnimator.new(rig: Rig): PoseDriver
+	local self = setmetatable({}, PoseAnimator) :: any
+	self.rig = rig
+	self.blend = 1
+	self.slot = "Idle"
+	self.startedAt = os.clock()
+	self.duration = 0
+	self.attackSide = nil
+	self.severity = 1
+	self.dodgeDir = 1
+	self.time = math.random() * 10
+	self.track = nil
+	self.trackSlot = nil
+	self.animator = rig.humanoid:FindFirstChildOfClass("Animator")
+	self.stepConnection = nil
+	self.mixamoBusyUntil = 0
+	self.movingSpeed = 0
+	self.strafe = 0
+	self.enabled = true
+	return self :: PoseDriver
+end
+
+function PoseAnimator.setSlot(self: PoseDriver, slot: Slot, duration: number, opts: { attack: string?, severity: number?, dodgeDir: number? }?)
+	local striking = slot == "Jab" or slot == "Cross" or slot == "Hook" or slot == "Uppercut"
+	if self.slot == slot and not striking then
+		return
+	end
+	self.slot = slot
+	self.startedAt = os.clock()
+	self.duration = duration
+	self.attackSide = if opts and opts.attack then opts.attack else nil
+	self.severity = if opts and opts.severity then opts.severity else 1
+	self.dodgeDir = if opts and opts.dodgeDir then opts.dodgeDir else 1
+	self.blend = 0
+
+	local animId = Config.Animations[slot]
+	if animId ~= "" and self.animator then
+		self:playMixamo(slot, animId, duration)
+	end
+end
+
+function PoseAnimator.playMixamo(self: PoseDriver, slot: Slot, animationId: string, duration: number)
+	if self.track then
+		self.track:Stop(0.08)
+		self.track:Destroy()
+		self.track = nil
+	end
+	local animator = self.animator :: Instance?
+	if not animator or not animator:IsA("Animator") then
+		return
+	end
+	local animation = Instance.new("Animation")
+	animation.AnimationId = if string.find(animationId, "rbxassetid://", 1, true)
+		then animationId
+		else `rbxassetid://{animationId}`
+	local ok, track = pcall(function()
+		return (animator :: Animator):LoadAnimation(animation)
+	end)
+	animation:Destroy()
+	if not ok or typeof(track) ~= "Instance" then
+		return
+	end
+	local loaded = track :: AnimationTrack
+	loaded.Priority = Enum.AnimationPriority.Action
+	loaded.Looped = false
+	loaded:Play(0.08, 1, 1)
+	self.track = loaded
+	self.trackSlot = slot
+	self.mixamoBusyUntil = os.clock() + math.max(duration, 0.15)
+end
+
+function PoseAnimator.setMotion(self: PoseDriver, speed: number, strafe: number)
+	self.movingSpeed = speed
+	self.strafe = strafe
+end
+
+local function locomotionLayer(animator: PoseDriver): { [string]: CFrame }
+	if animator.movingSpeed <= 0.6 then
+		return {}
+	end
+	local source = Library.locomotion(animator.time, animator.movingSpeed, animator.strafe)
+	-- Arms stay in guard while the legs walk: copy only the lower body and
+	-- spine so the guard does not pump with the stride.
+	local walk: { [string]: CFrame } = {}
+	for joint, cf in source do
+		if joint ~= "LeftShoulder" and joint ~= "RightShoulder" then
+			walk[joint] = cf
+		end
+	end
+	walk.Waist = CFrame.Angles(0, 0, 0)
+	return walk
+end
+
+function PoseAnimator.evaluate(self: PoseDriver, now: number): { [string]: CFrame }
+	local t = now - self.startedAt
+	local phase = if self.duration > 0 then math.clamp(t / self.duration, 0, 1) else 0
+	local stance = Library.stance()
+	local slot = self.slot
+	local pose: { [string]: CFrame }
+
+	if slot == "Idle" then
+		pose = Poser.blend(stance, Library.idle(self.time, 1), 1)
+		pose = Poser.blend(pose, locomotionLayer(self), 1)
+	elseif slot == "Guard" then
+		pose = Poser.blend(Poser.blend(stance, Library.guard(), 1), locomotionLayer(self), 1)
+	elseif slot == "Block" then
+		pose = Poser.blend(stance, Library.block(), 1)
+	elseif slot == "Jab" then
+		pose = Poser.blend(stance, Library.jab(phase), 1)
+	elseif slot == "Cross" then
+		pose = Poser.blend(stance, Library.cross(phase), 1)
+	elseif slot == "Hook" then
+		local side: "Left" | "Right" = if self.attackSide == "Right" then "Right" else "Left"
+		pose = Poser.blend(stance, Library.hook(phase, side), 1)
+	elseif slot == "Uppercut" then
+		local side: "Left" | "Right" = if self.attackSide == "Left" then "Left" else "Right"
+		pose = Poser.blend(stance, Library.uppercut(phase, side), 1)
+	elseif slot == "Dodge" then
+		pose = Poser.blend(stance, Library.dodge(phase, self.dodgeDir), 1)
+	elseif slot == "Hit" then
+		pose = Poser.blend(stance, Library.hit(phase, self.severity), 1)
+	elseif slot == "Stun" then
+		local wobble = math.sin(self.time * 14) * 0.12
+		pose = Poser.blend(stance, Library.hit(0.65, 0.5), 1)
+		pose = Poser.blend(pose, {
+			Waist = CFrame.Angles(0, wobble, wobble * 0.6),
+			Neck = CFrame.Angles(wobble, 0, 0),
+		}, 1)
+	elseif slot == "KO" then
+		pose = Poser.blend(stance, Library.ko(math.min(1, phase + 0.35), self.dodgeDir), 1)
+	elseif slot == "Victory" then
+		pose = Poser.blend(stance, Library.victory(phase), 1)
+	elseif slot == "Intro" then
+		pose = Poser.blend(stance, Library.idle(self.time * 1.6, 0.8), 1)
+	else
+		pose = stance
+	end
+
+	return pose
+end
+
+function PoseAnimator.update(self: PoseDriver, dt: number)
+	if not self.enabled then
+		return
+	end
+	self.time += dt
+
+	local now = os.clock()
+	local rig = self.rig
+	if not rig.model.Parent or not rig.humanoid.Parent then
+		self:stop()
+		return
+	end
+
+	-- Mixamo owns the joints while its track runs.
+	if self.track and self.trackSlot and now < self.mixamoBusyUntil then
+		local track: AnimationTrack = self.track :: AnimationTrack
+		local elapsed: number = (track :: any).Time or 0
+		local length: number = (track :: any).Length or 0
+		if length > 0 and elapsed >= length then
+			self.mixamoBusyUntil = 0
+		else
+			return
+		end
+	end
+
+	local targetPose = self:evaluate(now)
+
+	local slot = self.slot
+	local blendRate = if slot == "Jab" or slot == "Cross" or slot == "Hook" or slot == "Uppercut"
+		then 22
+		elseif slot == "Hit" or slot == "Dodge" then 18
+		elseif slot == "KO" then 6
+		else 10
+	self.blend = math.min(1, self.blend + dt * blendRate)
+	local alpha = math.clamp(self.blend, 0, 1)
+
+	for joint, rotation in targetPose do
+		local motor = rig.joints[joint]
+		local c0: CFrame? = rig.c0[joint]
+		if motor and c0 then
+			local blendedRotation = CFrame.identity:Lerp(rotation, alpha)
+			local transform = Poser.jointTransform(c0 :: CFrame, blendedRotation)
+			motor.Transform = motor.Transform:Lerp(transform, math.min(1, dt * 30))
+		end
+	end
+
+	-- Joints the target pose does not touch relax back to rest.
+	for joint, motor in rig.joints do
+		if not targetPose[joint] then
+			motor.Transform = motor.Transform:Lerp(CFrame.identity, math.min(1, dt * 8))
+		end
+	end
+end
+
+function PoseAnimator.start(self: PoseDriver)
+	if self.stepConnection then
+		return
+	end
+	self.stepConnection = RunService.Stepped:Connect(function(_, dt)
+		self:update(dt)
+	end)
+end
+
+function PoseAnimator.stop(self: PoseDriver)
+	if self.stepConnection then
+		self.stepConnection:Disconnect()
+		self.stepConnection = nil
+	end
+	if self.track then
+		self.track:Stop()
+		self.track:Destroy()
+		self.track = nil
+	end
+	self.trackSlot = nil
+	PoseAnimator.rest(self.rig)
+end
+
+return PoseAnimator
+]]></string>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="SoundService" referent="22">
+    <Properties>
+      <string name="Name">SoundService</string>
+      <bool name="RespectFilteringEnabled">true</bool>
+    </Properties>
+  </Item>
+  <Item class="StarterGui" referent="23">
+    <Properties>
+      <string name="Name">StarterGui</string>
+      <bool name="ResetPlayerGuiOnSpawn">true</bool>
+      <token name="ScreenOrientation">2</token>
+    </Properties>
+  </Item>
+  <Item class="StarterPlayer" referent="24">
+    <Properties>
+      <string name="Name">StarterPlayer</string>
+      <token name="CameraMode">0</token>
+      <float name="CharacterWalkSpeed">16</float>
+      <bool name="EnableMouseLockOption">true</bool>
+    </Properties>
+    <Item class="StarterPlayerScripts" referent="25">
+      <Properties>
+        <string name="Name">StarterPlayerScripts</string>
+      </Properties>
+      <Item class="LocalScript" referent="26">
+        <Properties>
+          <string name="Name">Client</string>
+          <string name="Source"><![CDATA[--!strict
+-- Client entry point.
+--
+-- Flow: lobby -> queue -> intro (cinematic) -> fight (third person) -> round
+-- end -> next round or match end -> back to lobby. All match state arrives in
+-- the server snapshot; the client renders it and sends intents.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Workspace = game:GetService("Workspace")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Net = require(Shared.Net)
+local Types = require(Shared.Types)
+
+local Hud = require(script.Hud)
+local CombatInput = require(script.CombatInput)
+local CameraEngine = require(script.Engine.CameraEngine)
+local AudioEngine = require(script.Engine.AudioEngine)
+
+local player = Players.LocalPlayer
+
+local latest: Types.Snapshot? = nil
+local cameraModeSet = ""
+local focusedRig: Model? = nil
+
+-- ------------------------------------------------------------------ helpers
+
+-- The match animates a purpose-built boxer rig, not the player's avatar. The
+-- camera has to follow that rig, and the avatar is parked out of sight so the
+-- player does not see a second, idle body standing in the ring.
+local cachedRig: Model? = nil
+
+local function rigForMe(): Model?
+	local snapshot = latest
+	if not snapshot or snapshot.phase == "Lobby" or snapshot.phase == "Queued" then
+		return nil
+	end
+	-- Snapshots arrive every frame, so only rescan when the cached rig is gone.
+	if cachedRig and cachedRig.Parent then
+		return cachedRig
+	end
+	cachedRig = nil
+	local myId = player.UserId
+	local arena = Workspace:FindFirstChild("KnockoutRing")
+	local scope: Instance = if arena then arena else Workspace
+	for _, descendant in scope:GetDescendants() do
+		if descendant:IsA("Model") and descendant:GetAttribute("BoxerRig") == true then
+			if descendant:GetAttribute("OwnerUserId") == myId then
+				cachedRig = descendant
+				return descendant
+			end
+		end
+	end
+	return nil
+end
+
+-- Remember what we overrode so the avatar comes back exactly as it was.
+local hiddenParts: { [BasePart]: number } = {}
+
+local function setAvatarVisible(visible: boolean)
+	local character = player.Character
+	if not character then
+		return
+	end
+	if visible then
+		for part, original in hiddenParts do
+			if part.Parent then
+				part.LocalTransparencyModifier = original
+			end
+		end
+		table.clear(hiddenParts)
+		return
+	end
+	for _, part in character:GetDescendants() do
+		if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+			if hiddenParts[part] == nil then
+				hiddenParts[part] = part.LocalTransparencyModifier
+			end
+			part.LocalTransparencyModifier = 1
+		end
+	end
+end
+
+-- What the camera should look at right now: my ring rig during a bout, my
+-- avatar otherwise.
+local function cameraTarget(): Model?
+	local rig = rigForMe()
+	if rig then
+		return rig
+	end
+	return player.Character
+end
+
+local function applyCameraForSnapshot(snapshot: Types.Snapshot)
+	if snapshot.cameraMode == cameraModeSet and cameraModeSet ~= "" then
+		return
+	end
+	cameraModeSet = snapshot.cameraMode
+
+	local target = cameraTarget()
+	if snapshot.cameraMode == "Cinematic" then
+		CameraEngine.setMode("Cinematic", target)
+	elseif snapshot.cameraMode == "Isometric" then
+		CameraEngine.setMode("Isometric", target, { distance = 44, angle = math.rad(34) })
+	else
+		CameraEngine.setMode("ThirdPerson", target)
+	end
+end
+
+local function sendCamera(mode: string)
+	local target = cameraTarget()
+	if mode == "FirstPerson" then
+		CameraEngine.setMode("FirstPerson", target)
+	elseif mode == "Isometric" then
+		CameraEngine.setMode("Isometric", target, { distance = 44, angle = math.rad(34) })
+	elseif mode == "Cinematic" then
+		CameraEngine.setMode("Cinematic", target)
+	else
+		CameraEngine.setMode("ThirdPerson", target)
+	end
+	cameraModeSet = ""
+end
+
+-- ------------------------------------------------------------------ build UI
+
+Hud.build()
+
+Hud.bind({
+	queue = function(mode: string, difficulty: string?)
+		Net.requestQueue():FireServer(mode, difficulty)
+	end,
+	cancelQueue = function()
+		Net.requestCancelQueue():FireServer()
+	end,
+	punch = function(attack: string)
+		Net.requestAttack():FireServer(attack)
+	end,
+	block = function(blocking: boolean)
+		Net.requestBlock():FireServer(blocking)
+	end,
+	dodge = function()
+		Net.requestDodge():FireServer(1)
+	end,
+	setCamera = function(mode: string)
+		sendCamera(mode)
+	end,
+})
+
+CombatInput.bind({
+	punch = function(attack: string)
+		Net.requestAttack():FireServer(attack)
+	end,
+	block = function(blocking: boolean)
+		Net.requestBlock():FireServer(blocking)
+	end,
+	dodge = function()
+		Net.requestDodge():FireServer(1)
+	end,
+	sprint = function(_sprinting: boolean)
+		-- Sprint speed is server-owned; the input exists so held-Shift does not
+		-- fight the default character controller.
+	end,
+})
+
+-- ------------------------------------------------------------------ events
+
+local function fighterIsMine(fighterId: string?): boolean
+	local snapshot = latest
+	if not snapshot or not fighterId then
+		return false
+	end
+	return snapshot.you == fighterId
+end
+
+-- The rig replicates a moment after the first in-match snapshot, so retarget
+-- whenever the rig we should be following changes, not just on mode changes.
+local function syncFocus()
+	local rig = rigForMe()
+	if rig == focusedRig then
+		return
+	end
+	focusedRig = rig
+	setAvatarVisible(rig == nil)
+	cameraModeSet = ""
+	local snapshot = latest
+	if snapshot then
+		applyCameraForSnapshot(snapshot)
+	end
+end
+
+Net.snapshot().OnClientEvent:Connect(function(snapshot: Types.Snapshot)
+	latest = snapshot
+	Hud.applySnapshot(snapshot)
+	syncFocus()
+	applyCameraForSnapshot(snapshot)
+
+	if snapshot.banner == "FIGHT" and snapshot.phase == "Round" then
+		CameraEngine.addShake(0.6)
+	end
+end)
+
+Net.combatEvent().OnClientEvent:Connect(function(event: Types.CombatEvent)
+	local kind = event.kind
+	if kind == "hit" then
+		if fighterIsMine(event.target) then
+			Hud.onHitYou(event.damage or 0)
+			CameraEngine.addShake(event.shake or 0.3)
+			AudioEngine.playHit(true)
+		elseif fighterIsMine(event.attacker) then
+			Hud.onHitThem(event.damage or 0, event.combo or 0)
+			AudioEngine.playHit(false)
+		end
+	elseif kind == "block" then
+		if fighterIsMine(event.target) or fighterIsMine(event.attacker) then
+			Hud.onBlocked()
+			AudioEngine.playBlock()
+		end
+	elseif kind == "guardBreak" then
+		if fighterIsMine(event.target) then
+			Hud.onGuardBreak()
+			CameraEngine.addShake(0.9)
+		end
+	elseif kind == "dodge" then
+		if fighterIsMine(event.target) then
+			Hud.onDodge()
+		end
+	elseif kind == "swing" then
+		AudioEngine.playWhoosh()
+	elseif kind == "roundEnd" then
+		AudioEngine.playBell()
+	end
+end)
+
+Net.setCameraMode().OnClientEvent:Connect(function(mode: unknown)
+	if type(mode) == "string" then
+		Hud.setCameraMode(mode)
+		sendCamera(mode)
+	end
+end)
+
+-- ------------------------------------------------------------------ movement
+
+-- The avatar is hidden during a bout, but it still runs the default character
+-- controller, which already turns keyboard, gamepad and the touch thumbstick
+-- into a camera-relative MoveDirection. Sampling that gives us movement input
+-- for free, and the server still owns the actual speed and position.
+task.spawn(function()
+	local last = Vector3.zero
+	local lastSprint = false
+	while true do
+		task.wait(0.05)
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local move = if humanoid then humanoid.MoveDirection else Vector3.zero
+		local sprint = move.Magnitude > 0.1
+			and game:GetService("UserInputService"):IsKeyDown(Enum.KeyCode.LeftShift)
+		if (move - last).Magnitude > 0.02 or sprint ~= lastSprint then
+			last = move
+			lastSprint = sprint
+			Net.requestMove():FireServer(move, sprint)
+		end
+	end
+end)
+
+-- ------------------------------------------------------------------ character
+
+local function onCharacter(character: Model)
+	local humanoid = character:WaitForChild("Humanoid", 8)
+	if not humanoid or not humanoid:IsA("Humanoid") then
+		return
+	end
+	-- A fresh avatar is always visible until the next match hides it.
+	setAvatarVisible(true)
+
+	-- The ring is a seated arena: players walk in the lobby and are pulled
+	-- onto the canvas by the match. Keep the default controller sane.
+	humanoid.WalkSpeed = 16
+	humanoid.JumpPower = 0
+	humanoid.UseJumpPower = true
+
+	local snapshot = latest
+	if snapshot and snapshot.phase ~= "Lobby" and snapshot.phase ~= "Queued" then
+		CameraEngine.setMode("ThirdPerson", character)
+		cameraModeSet = ""
+	end
+end
+
+if player.Character then
+	task.spawn(onCharacter, player.Character)
+end
+player.CharacterAdded:Connect(onCharacter)
+
+-- Keep every screen resize sane; the HUD is anchored, so this only refreshes
+-- the camera FOV for very tall or wide windows.
+local function onViewport()
+	local camera = Workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local aspect = camera.ViewportSize.X / math.max(1, camera.ViewportSize.Y)
+	camera.FieldOfView = if aspect < 1 then 82 else 70
+end
+Workspace.CurrentCamera.Changed:Connect(function(prop)
+	if prop == "ViewportSize" then
+		onViewport()
+	end
+end)
+onViewport()
+]]></string>
+        </Properties>
+        <Item class="ModuleScript" referent="27">
+          <Properties>
+            <string name="Name">CombatInput</string>
+            <string name="Source"><![CDATA[--!strict
+-- Client combat input.
+--
+-- Keyboard: J jab, K cross, L hook, U uppercut, Space dodge, hold F block,
+--          Shift sprint while moving.
+-- Gamepad: X/Y/A/B punches, RB dodge, LB block.
+-- Touch: the HUD action buttons call the same handlers.
+--
+-- Every action sends an intent to the server. The client never guesses at
+-- damage; it only asks.
+
+local ContextActionService = game:GetService("ContextActionService")
+local UserInputService = game:GetService("UserInputService")
+
+local Shared = game:GetService("ReplicatedStorage").Shared
+local Net = require(Shared.Net)
+
+local InputController = {}
+
+type Handlers = {
+	punch: (attack: string) -> (),
+	block: (blocking: boolean) -> (),
+	dodge: () -> (),
+	sprint: (sprinting: boolean) -> (),
+}
+
+local handlers: Handlers? = nil
+local blocking = false
+
+local function setBlock(next: boolean)
+	if blocking == next then
+		return
+	end
+	blocking = next
+	if handlers then
+		handlers.block(next)
+	end
+end
+
+local function punch(attack: string)
+	if handlers then
+		handlers.punch(attack)
+	end
+end
+
+local function action(name: string, state: Enum.UserInputState): Enum.ContextActionResult
+	if state ~= Enum.UserInputState.Begin and state ~= Enum.UserInputState.End then
+		return Enum.ContextActionResult.Pass
+	end
+	if not handlers then
+		return Enum.ContextActionResult.Pass
+	end
+
+	if name == "BoxBlock" then
+		setBlock(state == Enum.UserInputState.Begin)
+		return Enum.ContextActionResult.Sink
+	elseif name == "BoxDodge" then
+		if state == Enum.UserInputState.Begin then
+			handlers.dodge()
+		end
+		return Enum.ContextActionResult.Sink
+	elseif name == "BoxSprint" then
+		handlers.sprint(state == Enum.UserInputState.Begin)
+		return Enum.ContextActionResult.Sink
+	end
+
+	for _, attack in { "Jab", "Cross", "Hook", "Uppercut" } do
+		if name == `Box{attack}` then
+			if state == Enum.UserInputState.Begin then
+				punch(attack)
+			end
+			return Enum.ContextActionResult.Sink
+		end
+	end
+
+	return Enum.ContextActionResult.Pass
+end
+
+function InputController.bind(callbacks: Handlers)
+	handlers = callbacks
+
+	ContextActionService:BindAction("BoxJab", action, true, Enum.KeyCode.J, Enum.KeyCode.ButtonX)
+	ContextActionService:BindAction("BoxCross", action, true, Enum.KeyCode.K, Enum.KeyCode.ButtonY)
+	ContextActionService:BindAction("BoxHook", action, true, Enum.KeyCode.L, Enum.KeyCode.ButtonA)
+	ContextActionService:BindAction("BoxUppercut", action, true, Enum.KeyCode.U, Enum.KeyCode.ButtonB)
+	ContextActionService:BindAction("BoxBlock", action, true, Enum.KeyCode.F, Enum.KeyCode.ButtonL1)
+	ContextActionService:BindAction("BoxDodge", action, true, Enum.KeyCode.Space, Enum.KeyCode.ButtonR1)
+	ContextActionService:BindAction("BoxSprint", action, true, Enum.KeyCode.LeftShift)
+
+	-- Make the mobile buttons read as actions, not as key names.
+	ContextActionService:SetTitle("BoxJab", "JAB")
+	ContextActionService:SetTitle("BoxCross", "CROSS")
+	ContextActionService:SetTitle("BoxHook", "HOOK")
+	ContextActionService:SetTitle("BoxUppercut", "UPPER")
+	ContextActionService:SetTitle("BoxBlock", "BLOCK")
+	ContextActionService:SetTitle("BoxDodge", "DODGE")
+	ContextActionService:SetTitle("BoxSprint", "SPRINT")
+	ContextActionService:SetPosition("BoxSprint", UDim2.new(1, -80, 1, -210))
+
+	-- The HUD supplies its own touch controls, so drop the generic buttons on
+	-- touch devices to avoid two sets of controls.
+	if UserInputService.TouchEnabled then
+		ContextActionService:SetTitle("BoxJab", "")
+		ContextActionService:SetTitle("BoxCross", "")
+		ContextActionService:SetTitle("BoxHook", "")
+		ContextActionService:SetTitle("BoxUppercut", "")
+		ContextActionService:SetTitle("BoxBlock", "")
+		ContextActionService:SetTitle("BoxDodge", "")
+		ContextActionService:SetTitle("BoxSprint", "")
+	end
+end
+
+function InputController.unbind()
+	handlers = nil
+	blocking = false
+	for _, name in { "BoxJab", "BoxCross", "BoxHook", "BoxUppercut", "BoxBlock", "BoxDodge", "BoxSprint" } do
+		ContextActionService:UnbindAction(name)
+	end
+end
+
+function InputController.isBlocking(): boolean
+	return blocking
+end
+
+-- Exposed for the HUD's touch buttons.
+function InputController.press(attack: string)
+	punch(attack)
+end
+
+function InputController.setBlockTouch(next: boolean)
+	setBlock(next)
+end
+
+function InputController.dodge()
+	if handlers then
+		handlers.dodge()
+	end
+end
+
+function InputController.setSprint(next: boolean)
+	if handlers then
+		handlers.sprint(next)
+	end
+end
+
+function InputController.sendAttack(attack: string)
+	Net.requestAttack():FireServer(attack)
+end
+
+return InputController
+]]></string>
+          </Properties>
+        </Item>
+        <Item class="Folder" referent="28">
+          <Properties>
+            <string name="Name">Engine</string>
+          </Properties>
+          <Item class="ModuleScript" referent="29">
+            <Properties>
+              <string name="Name">AnimationEngine</string>
+              <string name="Source">--!strict
+
+export type AnimationTrackMap = {[string]: AnimationTrack}
+
+local AnimationEngine = {}
+
+-- Safely load and play an animation, stopping conflicting tracks
+function AnimationEngine.playAnimation(humanoid: Humanoid, animationId: string, trackName: string, priority: Enum.AnimationPriority): AnimationTrack?
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then return nil end
+
+	local existingTrack = animator:GetPlayingAnimationTracks()
+	for _, track in existingTrack do
+		if track.Name == trackName and track.IsPlaying then
+			return track -- Already playing
+		end
+	end
+
+	local animation = Instance.new("Animation")
+	animation.AnimationId = animationId
+	
+	local track = animator:LoadAnimation(animation)
+	track.Name = trackName
+	track.Priority = priority
+	track:Play()
+	
+	return track
+end
+
+function AnimationEngine.stopAnimation(humanoid: Humanoid, trackName: string)
+	local animator = humanoid:FindFirstChildOfClass("Animator")
+	if not animator then return end
+	
+	for _, track in animator:GetPlayingAnimationTracks() do
+		if track.Name == trackName then
+			track:Stop(0.1) -- Smooth fade out
+			track:Destroy()
+		end
+	end
+end
+
+return AnimationEngine</string>
+            </Properties>
+          </Item>
+          <Item class="ModuleScript" referent="30">
+            <Properties>
+              <string name="Name">AudioEngine</string>
+              <string name="Source"><![CDATA[--!strict
+-- One tiny sound engine for the fight. It builds its own Sounds so no asset
+-- ids are required, and swaps in real Roblox library sounds if you drop ids
+-- into Config.Sounds later.
+
+local SoundService = game:GetService("SoundService")
+
+local AudioEngine = {}
+
+local pool: { [string]: Sound } = {}
+local enabled = true
+
+local PITCH = {
+	whoosh = { low = 0.85, high = 1.15 },
+	hit = { low = 0.9, high = 1.1 },
+	block = { low = 1.1, high = 1.3 },
+	bell = { low = 1, high = 1 },
+}
+
+local function randomPitch(kind: string): number
+	local range = PITCH[kind] or PITCH.hit
+	return range.low + math.random() * (range.high - range.low)
+end
+
+local function soundFor(kind: string): Sound?
+	if not enabled then
+		return nil
+	end
+	local existing = pool[kind]
+	if existing and existing.Parent then
+		return existing
+	end
+	local sound = Instance.new("Sound")
+	sound.Name = `Knockout_{kind}`
+	sound.Volume = 0.55
+	sound.RollOffMode = Enum.RollOffMode.Inverse
+	sound.Parent = SoundService
+	pool[kind] = sound
+	return sound
+end
+
+-- Roblox does not ship free boxing SFX ids by default, so the engine stays
+-- silent until ids are configured. The call sites are already wired, which is
+-- the part that matters: drop ids in and every punch is audible.
+local IDS: { [string]: string } = {}
+
+function AudioEngine.configure(ids: { [string]: string })
+	for kind, id in ids do
+		IDS[kind] = id
+	end
+end
+
+local function play(kind: string)
+	local id = IDS[kind]
+	if not id or id == "" then
+		return
+	end
+	local sound = soundFor(kind)
+	if not sound then
+		return
+	end
+	sound.SoundId = id
+	sound.PlaybackSpeed = randomPitch(kind)
+	sound.TimePosition = 0
+	sound:Play()
+end
+
+function AudioEngine.playWhoosh()
+	play("whoosh")
+end
+
+function AudioEngine.playHit(tookHit: boolean)
+	-- tookHit also steers pitch/volume; when no asset is set the HUD flash and
+	-- camera shake carry the impact instead.
+	local sound = soundFor("hit")
+	if not sound or not IDS.hit or IDS.hit == "" then
+		return
+	end
+	sound.SoundId = IDS.hit
+	sound.PlaybackSpeed = randomPitch("hit") * (if tookHit then 0.92 else 1)
+	sound.Volume = if tookHit then 0.7 else 0.55
+	sound:Play()
+end
+
+function AudioEngine.playBlock()
+	play("block")
+end
+
+function AudioEngine.playBell()
+	play("bell")
+end
+
+function AudioEngine.setEnabled(value: boolean)
+	enabled = value
+	if not value then
+		for _, sound in pool do
+			sound:Stop()
+		end
+	end
+end
+
+return AudioEngine
+]]></string>
+            </Properties>
+          </Item>
+          <Item class="ModuleScript" referent="31">
+            <Properties>
+              <string name="Name">CameraEngine</string>
+              <string name="Source"><![CDATA[--!strict
+-- Client camera controller. Owns the 4 modes and reads the mode the server
+-- replicates for the match (cinematic during intros, third person while
+-- fighting, isometric on demand).
+--
+-- This is the evolved version of the original stub: every mode now actually
+-- works, connections are tracked per mode instead of in one flat bag, and the
+-- head-hiding for first person is undone on the way out.
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+
+export type CameraMode = "FirstPerson" | "ThirdPerson" | "Isometric" | "Cinematic"
+
+export type CameraConfig = {
+	distance: number?,
+	height: number?,
+	angle: number?,
+	focus: BasePart?,
+	shakeStrength: number?,
+}
+
+local CameraEngine = {}
+
+local player = Players.LocalPlayer
+local mode: CameraMode = "ThirdPerson"
+local connection: RBXScriptConnection? = nil
+local hiddenParts: { [BasePart]: number } = {}
+local baseFov = 70
+local shake = 0
+local shakeDecay = 5
+
+local function camera(): Camera
+	return Workspace.CurrentCamera
+end
+
+local function anchorOf(model: Model?): BasePart?
+	if not model then
+		model = player.Character
+	end
+	if not model then
+		return nil
+	end
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RootPart then
+		return humanoid.RootPart
+	end
+	return model.PrimaryPart
+end
+
+local function setBodyVisibility(visible: boolean)
+	local character = player.Character
+	if not character then
+		return
+	end
+	if visible then
+		for part, original in hiddenParts do
+			if part.Parent then
+				part.LocalTransparencyModifier = original
+			end
+		end
+		table.clear(hiddenParts)
+	else
+		for _, part in character:GetDescendants() do
+			if part:IsA("BasePart") and part.Name ~= "HumanoidRootPart" then
+				if hiddenParts[part] == nil then
+					hiddenParts[part] = part.LocalTransparencyModifier
+				end
+				part.LocalTransparencyModifier = 1
+			elseif part:IsA("Decal") then
+				part.Transparency = 1
+			end
+		end
+	end
+end
+
+local function disconnect()
+	if connection then
+		connection:Disconnect()
+		connection = nil
+	end
+end
+
+function CameraEngine.getMode(): CameraMode
+	return mode
+end
+
+function CameraEngine.addShake(strength: number)
+	shake = math.max(shake, strength)
+end
+
+function CameraEngine.setMode(nextMode: CameraMode, target: Model?, config: CameraConfig?)
+	disconnect()
+	local previous = mode
+	mode = nextMode
+	local cam = camera()
+	local cfg: CameraConfig = config or {}
+
+	if previous == "FirstPerson" then
+		setBodyVisibility(true)
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			humanoid.CameraOffset = Vector3.zero
+		end
+		player.CameraMinZoomDistance = 0.5
+		player.CameraMaxZoomDistance = 128
+		cam.FieldOfView = baseFov
+	end
+
+	if nextMode == "ThirdPerson" then
+		cam.CameraType = Enum.CameraType.Custom
+		local anchor = anchorOf(target)
+		if anchor then
+			cam.CameraSubject = anchor
+		end
+		player.CameraMinZoomDistance = 4
+		player.CameraMaxZoomDistance = 18
+		cam.FieldOfView = baseFov
+		return
+	end
+
+	if nextMode == "FirstPerson" then
+		cam.CameraType = Enum.CameraType.Custom
+		local character = target or player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		if humanoid then
+			cam.CameraSubject = humanoid
+			humanoid.CameraOffset = Vector3.new(0, 0.15, -0.4)
+		end
+		setBodyVisibility(false)
+		player.CameraMinZoomDistance = 0.5
+		player.CameraMaxZoomDistance = 0.5
+		cam.FieldOfView = 84
+		return
+	end
+
+	if nextMode == "Isometric" then
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.FieldOfView = 42
+		local distance = cfg.distance or 46
+		local angle = cfg.angle or math.rad(38)
+		local heightBias = cfg.height or 1
+
+		connection = RunService.RenderStepped:Connect(function(dt: number)
+			local anchor = anchorOf(target)
+			if not anchor then
+				return
+			end
+			local focus = anchor.Position
+			if cfg.focus and cfg.focus.Parent then
+				focus = (focus + cfg.focus.Position) * 0.5
+			end
+
+			local offset = Vector3.new(
+				math.sin(angle) * distance,
+				math.cos(angle) * distance * heightBias + 4,
+				math.cos(angle) * distance
+			)
+
+			if shake > 0.001 then
+				shake = math.max(0, shake - dt * shakeDecay)
+				local s = shake * (cfg.shakeStrength or 1)
+				offset += Vector3.new(
+					(math.random() - 0.5) * s,
+					(math.random() - 0.5) * s,
+					(math.random() - 0.5) * s
+				)
+			end
+
+			cam.CFrame = CFrame.lookAt(focus + offset, focus)
+		end)
+		return
+	end
+
+	if nextMode == "Cinematic" then
+		cam.CameraType = Enum.CameraType.Scriptable
+		cam.FieldOfView = 58
+		local t = 0
+		connection = RunService.RenderStepped:Connect(function(dt: number)
+			t += dt
+			local anchor = anchorOf(target)
+			if not anchor then
+				return
+			end
+			local focus = anchor.Position + Vector3.new(0, 2.4, 0)
+			if cfg.focus and cfg.focus.Parent then
+				focus = (focus + cfg.focus.Position + Vector3.new(0, 2.4, 0)) * 0.5
+			end
+			-- Slow arc with a gentle push-in, deliberately calmer than the
+			-- isometric orbit so the two modes read differently.
+			local orbit = t * 0.18
+			local radius = 26 + math.sin(t * 0.27) * 6
+			local lift = 7 + math.sin(t * 0.19) * 2.5
+			local eye = focus + Vector3.new(math.cos(orbit) * radius, lift, math.sin(orbit) * radius)
+			cam.CFrame = CFrame.lookAt(eye, focus)
+		end)
+	end
+end
+
+function CameraEngine.reset()
+	CameraEngine.setMode("ThirdPerson")
+end
+
+-- Keep the camera attached to the character after a respawn.
+player.CharacterAdded:Connect(function()
+	if mode == "ThirdPerson" or mode == "FirstPerson" then
+		task.defer(function()
+			CameraEngine.setMode(mode)
+		end)
+	end
+end)
+
+return CameraEngine
+]]></string>
+            </Properties>
+          </Item>
+          <Item class="ModuleScript" referent="32">
+            <Properties>
+              <string name="Name">InputEngine</string>
+              <string name="Source">--!strict
+local UserInputService = game:GetService("UserInputService")
+local ContextActionService = game:GetService("ContextActionService")
+
+local InputEngine = {}
+
+export type InputAction = {
+	name: string,
+	description: string,
+	keyboardKey: Enum.KeyCode,
+	gamepadKey: Enum.KeyCode,
+	mobileIcon: string,
+	callback: (actionName: string, inputState: Enum.UserInputState, inputObject: InputObject) -&gt; ()
+}
+
+function InputEngine.registerAction(action: InputAction)
+	local function getPrompt()
+		if UserInputService.KeyboardEnabled then
+			return action.keyboardKey.Name
+		elseif UserInputService.GamepadEnabled then
+			return action.gamepadKey.Name
+		else
+			return action.mobileIcon
+		end
+	end
+
+	ContextActionService:BindAction(
+		action.name,
+		action.callback,
+		true, -- Create mobile button
+		action.keyboardKey,
+		action.gamepadKey
+	)
+	
+	-- Dynamically update button text based on device
+	ContextActionService:SetTitle(action.name, action.description .. " [" .. getPrompt() .. "]")
+end
+
+function InputEngine.unregisterAction(name: string)
+	ContextActionService:UnbindAction(name)
+end
+
+return InputEngine</string>
+            </Properties>
+          </Item>
+          <Item class="ModuleScript" referent="33">
+            <Properties>
+              <string name="Name">UIEngine</string>
+              <string name="Source">--!strict
+local UIEngine = {
+	ActiveScreen = nil :: ScreenGui?,
+	Screens = {} :: {[string]: ScreenGui},
+}
+
+-- Register a screen for managed toggling
+function UIEngine.registerScreen(name: string, screenGui: ScreenGui)
+	screenGui.Enabled = false
+	UIEngine.Screens[name] = screenGui
+end
+
+-- Safely transition between screens
+function UIEngine.showScreen(name: string)
+	local targetScreen = UIEngine.Screens[name]
+	if not targetScreen then
+		warn(`[UIEngine] Screen "{name}" not registered.`)
+		return
+	end
+
+	-- Hide current screen
+	if UIEngine.ActiveScreen then
+		UIEngine.ActiveScreen.Enabled = false
+	end
+
+	-- Show new screen
+	targetScreen.Enabled = true
+	UIEngine.ActiveScreen = targetScreen
+end
+
+-- High-value utility: Format seconds into HH:MM:SS (omits leading zeros)
+function UIEngine.formatTime(seconds: number): string
+	local h = math.floor(seconds / 3600)
+	local m = math.floor((seconds % 3600) / 60)
+	local s = math.floor(seconds % 60)
+	
+	if h &gt; 0 then
+		return string.format("%d:%02d:%02d", h, m, s)
+	elseif m &gt; 0 then
+		return string.format("%d:%02d", m, s)
+	else
+		return string.format("%d", s)
+	end
+end
+
+return UIEngine</string>
+            </Properties>
+          </Item>
+          <Item class="ModuleScript" referent="34">
+            <Properties>
+              <string name="Name">VFXEngine</string>
+              <string name="Source">--!strict
+local VFXEngine = {}
+local pools: {[string]: {Instance}} = {}
+
+local function getFromPool(template: Instance): Instance
+	local name = template.Name
+	if not pools[name] then
+		pools[name] = {}
+	end
+
+	local pool = pools[name]
+	local recycled: Instance? = table.remove(pool)
+
+	if recycled then
+		return recycled
+	end
+
+	return template:Clone()
+end
+
+local function returnToPool(templateName: string, instance: Instance)
+	if not pools[templateName] then
+		pools[templateName] = {}
+	end
+	
+	instance.Parent = nil
+	table.insert(pools[templateName], instance)
+end
+
+function VFXEngine.playVFX(vfxTemplate: Model, cframe: CFrame, duration: number?)
+	local instance = getFromPool(vfxTemplate)
+	if not instance:IsA("Model") then
+		instance:Destroy()
+		return
+	end
+	local vfx: Model = instance
+	vfx:PivotTo(cframe)
+	vfx.Parent = workspace
+	
+	-- Play all sounds and particle emitters inside the pooled model
+	for _, child in ipairs(vfx:GetDescendants()) do
+		if child:IsA("Sound") then
+			child:Play()
+		elseif child:IsA("ParticleEmitter") then
+			local count = child:GetAttribute("EmitCount")
+			child:Emit(if type(count) == "number" then count else 10)
+		end
+	end
+	
+	-- Return to pool after duration instead of destroying
+	task.delay(duration or 3, function()
+		if vfx.Parent then
+			returnToPool(vfxTemplate.Name, vfx)
+		end
+	end)
+end
+
+function VFXEngine.crossfadeSounds(soundA: Sound, soundB: Sound, duration: number)
+	task.spawn(function()
+		soundB.Volume = 0
+		soundB:Play()
+		
+		local start = os.clock()
+		while os.clock() - start &lt; duration do
+			local alpha = (os.clock() - start) / duration
+			soundA.Volume = math.clamp(1 - alpha, 0, 1)
+			soundB.Volume = math.clamp(alpha, 0, 1)
+			task.wait()
+		end
+		
+		soundA:Stop()
+		soundA.Volume = 1
+	end)
+end
+
+return VFXEngine</string>
+            </Properties>
+          </Item>
+        </Item>
+        <Item class="ModuleScript" referent="35">
+          <Properties>
+            <string name="Name">Hud</string>
+            <string name="Source"><![CDATA[--!strict
+-- Match HUD, lobby and hit feedback.
+--
+-- Visual direction: a 1970s title-fight poster crossed with a broadcast
+-- lower third. Bone paper, ink black, blood red and gold; condensed display
+-- type; corner plates with score pips; segmented bars. Deliberately not a
+-- rounded card kit.
+--
+-- Structure note: every element lives on one HudState record built once in
+-- Hud.build(). That keeps element references concrete and non-optional, which
+-- is what strict mode wants, and makes the render path a straight read.
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Types = require(Shared.Types)
+
+local Hud = {}
+
+local PLAYER = Players.LocalPlayer
+
+local PAPER = Color3.fromRGB(240, 232, 216)
+local INK = Color3.fromRGB(18, 20, 24)
+local INK_SOFT = Color3.fromRGB(34, 37, 43)
+local RED = Color3.fromRGB(198, 52, 42)
+local BLUE = Color3.fromRGB(48, 96, 172)
+local GOLD = Color3.fromRGB(234, 187, 84)
+local GREEN = Color3.fromRGB(126, 176, 94)
+local GUARD_BLUE = Color3.fromRGB(96, 152, 196)
+local MUTED = Color3.fromRGB(150, 144, 132)
+local TRACK = Color3.fromRGB(58, 54, 50)
+
+local DISPLAY = Font.new("rbxasset://fonts/families/Oswald.json", Enum.FontWeight.Bold)
+local BODY = Font.new("rbxasset://fonts/families/GothamSSm.json", Enum.FontWeight.Medium)
+
+export type Handlers = {
+	queue: (mode: string, difficulty: string?) -> (),
+	cancelQueue: () -> (),
+	punch: (attack: string) -> (),
+	block: (blocking: boolean) -> (),
+	dodge: () -> (),
+	setCamera: (mode: string) -> (),
+}
+
+local function newFrame(parent: Instance, name: string, color: Color3, transparency: number?): Frame
+	local f = Instance.new("Frame")
+	f.Name = name
+	f.BackgroundColor3 = color
+	f.BackgroundTransparency = transparency or 0
+	f.BorderSizePixel = 0
+	f.Parent = parent
+	return f
+end
+
+local function newLabel(parent: Instance, name: string, text: string, size: number, color: Color3, font: Font?): TextLabel
+	local l = Instance.new("TextLabel")
+	l.Name = name
+	l.BackgroundTransparency = 1
+	l.BorderSizePixel = 0
+	l.Text = text
+	l.FontFace = font or DISPLAY
+	l.TextSize = size
+	l.TextColor3 = color
+	l.TextXAlignment = Enum.TextXAlignment.Left
+	l.TextYAlignment = Enum.TextYAlignment.Center
+	l.Parent = parent
+	return l
+end
+
+local function stroke(parent: Instance, color: Color3, thickness: number, transparency: number?)
+	local s = Instance.new("UIStroke")
+	s.Color = color
+	s.Thickness = thickness
+	s.Transparency = transparency or 0
+	s.Parent = parent
+	return s
+end
+
+-- A bar is a track with a fill that grows from the left. Returning both lets
+-- the render path set only the fill.
+local function newBar(parent: Instance, name: string, color: Color3): (Frame, Frame)
+	local track = newFrame(parent, name, TRACK, 0.15)
+	track.ClipsDescendants = true
+	local fill = newFrame(track, "Fill", color, 0)
+	fill.Size = UDim2.fromScale(1, 1)
+	return track, fill
+end
+
+-- Corner plate: name, health bar, stamina/guard strip and score pips.
+type CornerPlate = {
+	plate: Frame,
+	name: TextLabel,
+	health: Frame,
+	stamina: Frame,
+	guard: Frame,
+	pips: { Frame },
+	alignRight: boolean,
+}
+
+local function buildCornerPlate(
+	parent: Instance,
+	name: string,
+	color: Color3,
+	alignRight: boolean
+): CornerPlate
+	local plate = newFrame(parent, name, INK_SOFT)
+	plate.Size = UDim2.new(0.34, -12, 0, 92)
+	if alignRight then
+		plate.Position = UDim2.new(1, -18, 0, 12)
+		plate.AnchorPoint = Vector2.new(1, 0)
+	else
+		plate.Position = UDim2.fromOffset(18, 12)
+	end
+
+	local stripe = newFrame(plate, "Stripe", color)
+	stripe.Size = UDim2.new(0, 6, 1, 0)
+	if alignRight then
+		stripe.Position = UDim2.new(1, -6, 0, 0)
+	end
+
+	local title = newLabel(plate, "CornerName", "CORNER", 30, PAPER)
+	title.Size = UDim2.new(1, -28, 0, 34)
+	title.Position = UDim2.fromOffset(16, 2)
+	if alignRight then
+		title.TextXAlignment = Enum.TextXAlignment.Right
+		title.Position = UDim2.fromOffset(8, 2)
+	end
+
+	local healthTrack, healthFill = newBar(plate, "HealthTrack", color)
+	healthTrack.Size = UDim2.new(1, -34, 0, 16)
+	healthTrack.Position = UDim2.fromOffset(16, 42)
+	if alignRight then
+		healthFill.AnchorPoint = Vector2.new(1, 0)
+		healthFill.Position = UDim2.new(1, 0, 0, 0)
+	end
+
+	local staminaTrack, staminaFill = newBar(plate, "StaminaTrack", GREEN)
+	staminaTrack.Size = UDim2.new(0.6, -14, 0, 6)
+	staminaTrack.Position = UDim2.fromOffset(16, 66)
+	if alignRight then
+		staminaFill.AnchorPoint = Vector2.new(1, 0)
+		staminaFill.Position = UDim2.new(1, 0, 0, 0)
+	end
+
+	local guardTrack, guardFill = newBar(plate, "GuardTrack", GUARD_BLUE)
+	guardTrack.Size = UDim2.new(0.4, -18, 0, 6)
+	guardTrack.Position = UDim2.new(0.6, 6, 0, 66)
+	if alignRight then
+		guardFill.AnchorPoint = Vector2.new(1, 0)
+		guardFill.Position = UDim2.new(1, 0, 0, 0)
+	end
+
+	local pips: { Frame } = {}
+	for i = 1, 2 do
+		local pip = newFrame(plate, `Pip{i}`, TRACK)
+		pip.Size = UDim2.fromOffset(13, 13)
+		pip.Position = if alignRight
+			then UDim2.new(0, 16 + (i - 1) * 19, 0, 26)
+			else UDim2.new(1, -20 - (i - 1) * 19, 0, 26)
+		table.insert(pips, pip)
+	end
+
+	return {
+		plate = plate,
+		name = title,
+		health = healthFill,
+		stamina = staminaFill,
+		guard = guardFill,
+		pips = pips,
+		alignRight = alignRight,
+	}
+end
+
+type TouchButton = {
+	button: TextButton,
+	attack: string?,
+	hold: boolean,
+}
+
+export type HudState = {
+	screen: ScreenGui,
+	lobby: Frame,
+	lobbyCancel: TextButton,
+	queueStatus: TextLabel,
+	hud: Frame,
+	red: CornerPlate,
+	blue: CornerPlate,
+	roundLabel: TextLabel,
+	clockLabel: TextLabel,
+	modeTag: TextLabel,
+	localStamina: Frame,
+	localGuard: Frame,
+	comboLabel: TextLabel,
+	banner: Frame,
+	bannerText: TextLabel,
+	bannerSub: TextLabel,
+	hitFlash: Frame,
+	vignette: Frame,
+	cameraButtons: { TextButton },
+	touchButtons: { TouchButton },
+}
+
+local state: HudState? = nil
+local handlers: Handlers? = nil
+local difficulty = "Contender"
+local currentMode = "ThirdPerson"
+local lastPhase = ""
+local bannerUntil = 0
+local comboUntil = 0
+local comboBaseSize = 44
+
+-- ------------------------------------------------------------------ build
+
+local function buildMatchHud(parent: Instance): HudState
+	local hud = newFrame(parent, "MatchHud", INK, 1)
+	hud.Size = UDim2.fromScale(1, 1)
+	hud.Visible = false
+
+	local top = newFrame(hud, "TopRail", INK, 0.12)
+	top.Size = UDim2.new(1, 0, 0, 118)
+
+	local hairline = newFrame(top, "Hairline", GOLD)
+	hairline.Size = UDim2.new(1, 0, 0, 2)
+	hairline.Position = UDim2.new(0, 0, 1, -2)
+
+	local red = buildCornerPlate(top, "RedCorner", RED, false)
+	local blue = buildCornerPlate(top, "BlueCorner", BLUE, true)
+
+	local center = newFrame(top, "CenterPlate", INK)
+	center.Size = UDim2.fromOffset(196, 92)
+	center.Position = UDim2.new(0.5, 0, 0, 12)
+	center.AnchorPoint = Vector2.new(0.5, 0)
+	stroke(center, GOLD, 2)
+
+	local roundLabel = newLabel(center, "Round", "ROUND 1", 15, GOLD)
+	roundLabel.Size = UDim2.new(1, 0, 0, 20)
+	roundLabel.Position = UDim2.fromOffset(0, 8)
+	roundLabel.TextXAlignment = Enum.TextXAlignment.Center
+
+	local clockLabel = newLabel(center, "Clock", "1:00", 46, PAPER)
+	clockLabel.Size = UDim2.new(1, 0, 0, 52)
+	clockLabel.Position = UDim2.fromOffset(0, 26)
+	clockLabel.TextXAlignment = Enum.TextXAlignment.Center
+
+	local modeTag = newLabel(center, "ModeTag", "P V P", 13, MUTED)
+	modeTag.Size = UDim2.new(1, 0, 0, 16)
+	modeTag.Position = UDim2.fromOffset(0, 74)
+	modeTag.TextXAlignment = Enum.TextXAlignment.Center
+
+	-- Local fighter readouts, bottom left.
+	local readouts = newFrame(hud, "Readouts", INK, 1)
+	readouts.Size = UDim2.fromOffset(320, 76)
+	readouts.Position = UDim2.new(0, 22, 1, -110)
+
+	local staminaCaption = newLabel(readouts, "StaminaCaption", "STAMINA", 12, GREEN)
+	staminaCaption.Size = UDim2.fromOffset(150, 14)
+	local guardCaption = newLabel(readouts, "GuardCaption", "GUARD", 12, GUARD_BLUE)
+	guardCaption.Position = UDim2.fromOffset(166, 0)
+	guardCaption.Size = UDim2.fromOffset(140, 14)
+
+	local localStaminaTrack, localStamina = newBar(readouts, "LocalStamina", GREEN)
+	localStaminaTrack.Size = UDim2.fromOffset(150, 12)
+	localStaminaTrack.Position = UDim2.fromOffset(0, 18)
+	local localGuardTrack, localGuard = newBar(readouts, "LocalGuard", GUARD_BLUE)
+	localGuardTrack.Size = UDim2.fromOffset(140, 12)
+	localGuardTrack.Position = UDim2.fromOffset(166, 18)
+
+	local legend = newLabel(
+		readouts,
+		"Legend",
+		"J  JAB    K  CROSS    L  HOOK    U  UPPER    F  GUARD    SPACE  SLIP",
+		11,
+		MUTED,
+		BODY
+	)
+	legend.Size = UDim2.fromOffset(320, 14)
+	legend.Position = UDim2.fromOffset(0, 44)
+
+	local comboLabel = newLabel(hud, "Combo", "", 44, GOLD)
+	comboLabel.Size = UDim2.fromOffset(340, 60)
+	comboLabel.Position = UDim2.new(1, -26, 1, -132)
+	comboLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+	local banner = newFrame(hud, "Banner", INK, 0.1)
+	banner.Size = UDim2.fromOffset(640, 136)
+	banner.Position = UDim2.new(0.5, 0, 0.32, 0)
+	banner.AnchorPoint = Vector2.new(0.5, 0.5)
+	banner.Visible = false
+	stroke(banner, GOLD, 2)
+
+	local bannerText = newLabel(banner, "BannerText", "FIGHT", 64, PAPER)
+	bannerText.Size = UDim2.new(1, -24, 0, 76)
+	bannerText.Position = UDim2.fromOffset(12, 6)
+	bannerText.TextXAlignment = Enum.TextXAlignment.Center
+
+	local bannerSub = newLabel(banner, "BannerSub", "", 15, GOLD)
+	bannerSub.Size = UDim2.new(1, -24, 0, 24)
+	bannerSub.Position = UDim2.fromOffset(12, 86)
+	bannerSub.TextXAlignment = Enum.TextXAlignment.Center
+
+	local vignette = newFrame(hud, "Vignette", RED, 1)
+	vignette.Size = UDim2.fromScale(1, 1)
+	vignette.ZIndex = 2
+
+	local hitFlash = newFrame(hud, "HitFlash", Color3.fromRGB(255, 240, 220), 1)
+	hitFlash.Size = UDim2.fromScale(1, 1)
+	hitFlash.ZIndex = 3
+
+	-- Camera switcher, small and out of the way.
+	local camRow = newFrame(hud, "CameraRow", INK, 1)
+	camRow.Size = UDim2.fromOffset(372, 26)
+	camRow.Position = UDim2.new(0.5, 0, 1, -36)
+	camRow.AnchorPoint = Vector2.new(0.5, 0)
+
+	local camModes = { "ThirdPerson", "FirstPerson", "Isometric", "Cinematic" }
+	local camNames = { "SHOULDER", "FIRST PERSON", "TOP DOWN", "BROADCAST" }
+	local cameraButtons: { TextButton } = {}
+	for i, mode in camModes do
+		local btn = Instance.new("TextButton")
+		btn.Name = mode
+		btn.Size = UDim2.fromOffset(90, 24)
+		btn.Position = UDim2.fromOffset((i - 1) * 94, 0)
+		btn.BackgroundColor3 = INK
+		btn.BackgroundTransparency = 0.2
+		btn.Text = camNames[i]
+		btn.TextColor3 = if mode == currentMode then GOLD else MUTED
+		btn.FontFace = DISPLAY
+		btn.TextSize = 12
+		btn.BorderSizePixel = 0
+		btn.Parent = camRow
+		table.insert(cameraButtons, btn)
+
+		local captured = mode
+		btn.Activated:Connect(function()
+			currentMode = captured
+			if handlers then
+				handlers.setCamera(captured)
+			end
+			for j, other in cameraButtons do
+				other.TextColor3 = if camModes[j] == currentMode then GOLD else MUTED
+			end
+		end)
+	end
+
+	local touchButtons: { TouchButton } = {}
+	if UserInputService.TouchEnabled then
+		local pad = newFrame(hud, "TouchPad", INK, 1)
+		pad.Size = UDim2.fromOffset(272, 220)
+		pad.Position = UDim2.new(1, -288, 1, -288)
+
+		local punchButtons = {
+			{ text = "JAB", attack = "Jab", x = 0, y = 132 },
+			{ text = "CROSS", attack = "Cross", x = 92, y = 132 },
+			{ text = "HOOK", attack = "Hook", x = 184, y = 132 },
+			{ text = "UPPER", attack = "Uppercut", x = 92, y = 44 },
+		}
+		for _, def in punchButtons do
+			local btn = Instance.new("TextButton")
+			btn.Size = UDim2.fromOffset(80, 80)
+			btn.Position = UDim2.fromOffset(def.x, def.y)
+			btn.BackgroundColor3 = INK_SOFT
+			btn.BackgroundTransparency = 0.15
+			btn.Text = def.text
+			btn.TextColor3 = PAPER
+			btn.FontFace = DISPLAY
+			btn.TextSize = 16
+			btn.BorderSizePixel = 0
+			btn.Parent = pad
+			stroke(btn, GOLD, 1.5, 0.4)
+			local attack = def.attack
+			btn.Activated:Connect(function()
+				if handlers then
+					handlers.punch(attack)
+				end
+			end)
+			table.insert(touchButtons, { button = btn, attack = attack, hold = false })
+		end
+
+		local guardBtn = Instance.new("TextButton")
+		guardBtn.Size = UDim2.fromOffset(80, 80)
+		guardBtn.Position = UDim2.fromOffset(0, 44)
+		guardBtn.BackgroundColor3 = Color3.fromRGB(30, 54, 76)
+		guardBtn.Text = "GUARD"
+		guardBtn.TextColor3 = PAPER
+		guardBtn.FontFace = DISPLAY
+		guardBtn.TextSize = 15
+		guardBtn.BorderSizePixel = 0
+		guardBtn.Parent = pad
+		guardBtn.MouseButton1Down:Connect(function()
+			if handlers then
+				handlers.block(true)
+			end
+		end)
+		guardBtn.MouseButton1Up:Connect(function()
+			if handlers then
+				handlers.block(false)
+			end
+		end)
+
+		local slipBtn = Instance.new("TextButton")
+		slipBtn.Size = UDim2.fromOffset(80, 80)
+		slipBtn.Position = UDim2.fromOffset(184, 44)
+		slipBtn.BackgroundColor3 = Color3.fromRGB(74, 40, 40)
+		slipBtn.Text = "SLIP"
+		slipBtn.TextColor3 = PAPER
+		slipBtn.FontFace = DISPLAY
+		slipBtn.TextSize = 15
+		slipBtn.BorderSizePixel = 0
+		slipBtn.Parent = pad
+		slipBtn.Activated:Connect(function()
+			if handlers then
+				handlers.dodge()
+			end
+		end)
+	end
+
+	return {
+		screen = parent :: ScreenGui,
+		lobby = newFrame(parent, "placeholder", INK, 1),
+		lobbyCancel = Instance.new("TextButton"),
+		queueStatus = newLabel(parent, "placeholder", "", 12, GOLD),
+		hud = hud,
+		red = red,
+		blue = blue,
+		roundLabel = roundLabel,
+		clockLabel = clockLabel,
+		modeTag = modeTag,
+		localStamina = localStamina,
+		localGuard = localGuard,
+		comboLabel = comboLabel,
+		banner = banner,
+		bannerText = bannerText,
+		bannerSub = bannerSub,
+		hitFlash = hitFlash,
+		vignette = vignette,
+		cameraButtons = cameraButtons,
+		touchButtons = touchButtons,
+	}
+end
+
+type LobbyParts = {
+	root: Frame,
+	cancel: TextButton,
+	status: TextLabel,
+}
+
+local function buildLobby(parent: Instance): LobbyParts
+	local root = newFrame(parent, "Lobby", INK, 0.04)
+	root.Size = UDim2.fromScale(1, 1)
+
+	-- Slanted poster band behind the wordmark.
+	local band = newFrame(root, "Band", RED, 0.08)
+	band.Size = UDim2.new(1, 0, 0, 176)
+	band.Position = UDim2.new(0, 0, 0, 108)
+	band.Rotation = -1.6
+
+	local eyebrow = newLabel(root, "Eyebrow", "ROUND ONE  ·  THREE ROUNDS  ·  ONE WINNER", 13, GOLD)
+	eyebrow.Size = UDim2.fromOffset(620, 18)
+	eyebrow.Position = UDim2.new(0.5, 0, 0, 60)
+	eyebrow.AnchorPoint = Vector2.new(0.5, 0)
+	eyebrow.TextXAlignment = Enum.TextXAlignment.Center
+
+	local title = newLabel(root, "Title", "KNOCKOUT", 112, PAPER)
+	title.Size = UDim2.new(1, 0, 0, 124)
+	title.Position = UDim2.new(0, 0, 0, 104)
+	title.TextXAlignment = Enum.TextXAlignment.Center
+
+	local subtitle = newLabel(root, "Subtitle", "R  I  N  G", 24, INK)
+	subtitle.Size = UDim2.new(1, 0, 0, 28)
+	subtitle.Position = UDim2.new(0, 0, 0, 222)
+	subtitle.TextXAlignment = Enum.TextXAlignment.Center
+
+	local row = newFrame(root, "Modes", INK, 1)
+	row.Size = UDim2.fromOffset(700, 252)
+	row.Position = UDim2.new(0.5, 0, 0, 292)
+	row.AnchorPoint = Vector2.new(0.5, 0)
+
+	local function modePlate(name: string, x: number, stripeColor: Color3, heading: string, copy: string): Frame
+		local plate = newFrame(row, name, INK_SOFT)
+		plate.Size = UDim2.fromOffset(330, 252)
+		plate.Position = UDim2.fromOffset(x, 0)
+
+		local stripe = newFrame(plate, "Stripe", stripeColor)
+		stripe.Size = UDim2.new(1, 0, 0, 5)
+
+		local head = newLabel(plate, "Heading", heading, 38, PAPER)
+		head.Size = UDim2.new(1, -40, 0, 44)
+		head.Position = UDim2.fromOffset(20, 18)
+
+		local body = newLabel(plate, "Copy", copy, 14, Color3.fromRGB(196, 190, 178), BODY)
+		body.Size = UDim2.new(1, -40, 0, 62)
+		body.Position = UDim2.fromOffset(20, 66)
+		body.TextWrapped = true
+		body.TextYAlignment = Enum.TextYAlignment.Top
+
+		return plate
+	end
+
+	local pvp = modePlate(
+		"PvP",
+		0,
+		RED,
+		"FACE OFF",
+		"Queue against another player. Best of three, real guard breaks, real slips."
+	)
+	local pvpButton = Instance.new("TextButton")
+	pvpButton.Size = UDim2.new(1, -40, 0, 54)
+	pvpButton.Position = UDim2.fromOffset(20, 168)
+	pvpButton.BackgroundColor3 = RED
+	pvpButton.Text = "ENTER THE QUEUE"
+	pvpButton.TextColor3 = PAPER
+	pvpButton.FontFace = DISPLAY
+	pvpButton.TextSize = 20
+	pvpButton.BorderSizePixel = 0
+	pvpButton.Parent = pvp
+	pvpButton.Activated:Connect(function()
+		if handlers then
+			handlers.queue("PvP", nil)
+		end
+	end)
+
+	local ai = modePlate(
+		"AI",
+		370,
+		BLUE,
+		"RING BOT",
+		"The house bot reads your wind-up, blocks, slips and punishes whiffs."
+	)
+
+	local diffs = { "Rookie", "Contender", "Champion" }
+	local diffButtons: { TextButton } = {}
+	for i, name in diffs do
+		local btn = Instance.new("TextButton")
+		btn.Name = name
+		btn.Size = UDim2.fromOffset(92, 32)
+		btn.Position = UDim2.fromOffset(20 + (i - 1) * 100, 128)
+		btn.BackgroundColor3 = INK
+		btn.Text = string.upper(name)
+		btn.TextColor3 = if name == difficulty then GOLD else MUTED
+		btn.FontFace = DISPLAY
+		btn.TextSize = 13
+		btn.BorderSizePixel = 0
+		btn.Parent = ai
+		stroke(btn, if name == difficulty then GOLD else TRACK, 1)
+		table.insert(diffButtons, btn)
+		local chosen = name
+		btn.Activated:Connect(function()
+			difficulty = chosen
+			for j, other in diffButtons do
+				local selected = diffs[j] == chosen
+				other.TextColor3 = if selected then GOLD else MUTED
+				local outline = other:FindFirstChildOfClass("UIStroke")
+				if outline then
+					outline.Color = if selected then GOLD else TRACK
+				end
+			end
+		end)
+	end
+
+	local aiButton = Instance.new("TextButton")
+	aiButton.Size = UDim2.new(1, -40, 0, 54)
+	aiButton.Position = UDim2.fromOffset(20, 168)
+	aiButton.BackgroundColor3 = BLUE
+	aiButton.Text = "FIGHT THE BOT"
+	aiButton.TextColor3 = PAPER
+	aiButton.FontFace = DISPLAY
+	aiButton.TextSize = 20
+	aiButton.BorderSizePixel = 0
+	aiButton.Parent = ai
+	aiButton.Activated:Connect(function()
+		if handlers then
+			handlers.queue("AI", difficulty)
+		end
+	end)
+
+	local status = newLabel(root, "QueueStatus", "", 15, GOLD)
+	status.Size = UDim2.fromOffset(620, 22)
+	status.Position = UDim2.new(0.5, 0, 0, 560)
+	status.AnchorPoint = Vector2.new(0.5, 0)
+	status.TextXAlignment = Enum.TextXAlignment.Center
+
+	local cancel = Instance.new("TextButton")
+	cancel.Name = "CancelQueue"
+	cancel.Size = UDim2.fromOffset(190, 34)
+	cancel.Position = UDim2.new(0.5, 0, 0, 590)
+	cancel.AnchorPoint = Vector2.new(0.5, 0)
+	cancel.BackgroundColor3 = INK_SOFT
+	cancel.Text = "LEAVE QUEUE"
+	cancel.TextColor3 = PAPER
+	cancel.FontFace = DISPLAY
+	cancel.TextSize = 14
+	cancel.BorderSizePixel = 0
+	cancel.Visible = false
+	cancel.Parent = root
+	stroke(cancel, GOLD, 1, 0.5)
+	cancel.Activated:Connect(function()
+		if handlers then
+			handlers.cancelQueue()
+		end
+	end)
+
+	local footer = newLabel(
+		root,
+		"Footer",
+		"J  JAB      K  CROSS      L  HOOK      U  UPPERCUT      F  GUARD      SPACE  SLIP      SHIFT  SPRINT",
+		13,
+		MUTED
+	)
+	footer.Size = UDim2.fromOffset(940, 18)
+	footer.Position = UDim2.new(0.5, 0, 1, -46)
+	footer.AnchorPoint = Vector2.new(0.5, 0)
+	footer.TextXAlignment = Enum.TextXAlignment.Center
+
+	return { root = root, cancel = cancel, status = status }
+end
+
+-- ------------------------------------------------------------------ effects
+
+local function flash(color: Color3, peak: number, fade: number)
+	local s = state
+	if not s then
+		return
+	end
+	local overlay = s.hitFlash
+	overlay.BackgroundColor3 = color
+	overlay.BackgroundTransparency = 1 - peak
+	TweenService:Create(overlay, TweenInfo.new(fade, Enum.EasingStyle.Quad), {
+		BackgroundTransparency = 1,
+	}):Play()
+end
+
+local function popText(text: string, color: Color3, size: number)
+	local s = state
+	if not s then
+		return
+	end
+	local pop = newLabel(s.screen, "Pop", text, size, color)
+	pop.AnchorPoint = Vector2.new(0.5, 0.5)
+	pop.Position = UDim2.new(0.5, math.random(-90, 90), 0.44, math.random(-24, 24))
+	pop.Size = UDim2.fromOffset(320, 56)
+	pop.TextXAlignment = Enum.TextXAlignment.Center
+	pop.Rotation = math.random(-5, 5)
+	pop.ZIndex = 4
+
+	TweenService:Create(pop, TweenInfo.new(0.55, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		Position = pop.Position - UDim2.fromOffset(0, 44),
+		TextTransparency = 1,
+	}):Play()
+	task.delay(0.62, function()
+		if pop.Parent then
+			pop:Destroy()
+		end
+	end)
+end
+
+local function showBanner(text: string, detail: string?, duration: number)
+	local s = state
+	if not s then
+		return
+	end
+	s.bannerText.Text = text
+	s.bannerSub.Text = detail or ""
+	s.banner.Visible = true
+	s.banner.BackgroundTransparency = 0.12
+	s.bannerText.TextTransparency = 0
+	s.bannerSub.TextTransparency = 0
+	bannerUntil = os.clock() + duration
+	s.banner.Size = UDim2.fromOffset(560, 120)
+	TweenService:Create(s.banner, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+		Size = UDim2.fromOffset(640, 136),
+	}):Play()
+end
+
+local function hideBanner()
+	local s = state
+	if s then
+		s.banner.Visible = false
+	end
+end
+
+local function setBar(fill: Frame, value: number, max: number)
+	local ratio = if max > 0 then math.clamp(value / max, 0, 1) else 0
+	fill.Size = UDim2.fromScale(ratio, 1)
+end
+
+local function setPips(pips: { Frame }, score: number)
+	for i, pip in pips do
+		pip.BackgroundColor3 = if i <= score then GOLD else TRACK
+	end
+end
+
+local function findFighter(snapshot: Types.Snapshot, id: string?): Types.FighterInfo?
+	if not id then
+		return nil
+	end
+	for _, info in snapshot.fighters do
+		if info.id == id then
+			return info
+		end
+	end
+	return nil
+end
+
+-- ------------------------------------------------------------------ public
+
+function Hud.bind(callbacks: Handlers)
+	handlers = callbacks
+end
+
+function Hud.build()
+	if state then
+		return
+	end
+	local screen = Instance.new("ScreenGui")
+	screen.Name = "KnockoutHud"
+	screen.ResetOnSpawn = false
+	screen.IgnoreGuiInset = true
+	screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screen.DisplayOrder = 10
+	screen.Parent = PLAYER:WaitForChild("PlayerGui")
+
+	local built = buildMatchHud(screen)
+	local lobby = buildLobby(screen)
+	built.lobby = lobby.root
+	built.lobbyCancel = lobby.cancel
+	built.queueStatus = lobby.status
+	state = built
+
+	RunService.RenderStepped:Connect(function()
+		if bannerUntil > 0 and os.clock() > bannerUntil then
+			bannerUntil = 0
+			hideBanner()
+		end
+		if comboUntil > 0 and os.clock() > comboUntil then
+			comboUntil = 0
+			built.comboLabel.Text = ""
+		end
+	end)
+end
+
+function Hud.applySnapshot(snapshot: Types.Snapshot)
+	local s = state
+	if not s then
+		return
+	end
+	local inMatch = snapshot.phase ~= "Lobby" and snapshot.phase ~= "Queued"
+	s.lobby.Visible = not inMatch
+	s.hud.Visible = inMatch
+	s.lobbyCancel.Visible = snapshot.phase == "Queued"
+
+	if not inMatch then
+		s.queueStatus.Text = if snapshot.phase == "Queued"
+			then `IN THE QUEUE  ·  {snapshot.queueSize} WAITING`
+			else ""
+		return
+	end
+
+	local red = findFighter(snapshot, snapshot.redId)
+	local blue = findFighter(snapshot, snapshot.blueId)
+
+	if red then
+		s.red.name.Text = string.upper(red.name)
+		setBar(s.red.health, red.health, red.maxHealth)
+		setBar(s.red.stamina, red.stamina, red.maxStamina)
+		setBar(s.red.guard, red.guard, red.maxGuard)
+	end
+	if blue then
+		s.blue.name.Text = string.upper(blue.name)
+		setBar(s.blue.health, blue.health, blue.maxHealth)
+		setBar(s.blue.stamina, blue.stamina, blue.maxStamina)
+		setBar(s.blue.guard, blue.guard, blue.maxGuard)
+	end
+	setPips(s.red.pips, snapshot.redScore)
+	setPips(s.blue.pips, snapshot.blueScore)
+
+	s.roundLabel.Text = `ROUND {snapshot.round} OF {snapshot.maxRounds}`
+	local seconds = math.max(0, math.floor(snapshot.clock))
+	s.clockLabel.Text = string.format("%d:%02d", seconds // 60, seconds % 60)
+	s.modeTag.Text = if red and red.isBot and blue and blue.isBot then "BOT BOUT" else "P V P"
+
+	local mine = if snapshot.corner == "Red" then red else blue
+	if mine then
+		setBar(s.localStamina, mine.stamina, mine.maxStamina)
+		setBar(s.localGuard, mine.guard, mine.maxGuard)
+	end
+
+	local phaseKey = `{snapshot.phase}:{snapshot.round}`
+	if phaseKey ~= lastPhase then
+		lastPhase = phaseKey
+		if snapshot.phase == "Intro" then
+			local title = snapshot.banner or `ROUND {snapshot.round}`
+			showBanner(string.upper(title), snapshot.bannerDetail, 2.6)
+		elseif snapshot.phase == "Round" then
+			showBanner("FIGHT", nil, 1.1)
+		elseif snapshot.phase == "RoundEnd" or snapshot.phase == "MatchEnd" then
+			showBanner(string.upper(snapshot.banner or "ROUND OVER"), snapshot.bannerDetail, 4)
+		end
+	end
+end
+
+function Hud.onHitYou(damage: number)
+	flash(RED, math.min(0.4, 0.12 + damage / 60), 0.36)
+	popText(`-{math.floor(damage)}`, GOLD, 40)
+end
+
+function Hud.onHitThem(_damage: number, combo: number)
+	flash(PAPER, 0.1, 0.2)
+	local s = state
+	if combo > 1 and s then
+		s.comboLabel.Text = `{combo} HIT COMBO`
+		comboUntil = os.clock() + 1.8
+		TweenService:Create(s.comboLabel, TweenInfo.new(0.14, Enum.EasingStyle.Back), {
+			TextSize = comboBaseSize + 8,
+		}):Play()
+		task.delay(0.16, function()
+			if state then
+				TweenService:Create(state.comboLabel, TweenInfo.new(0.2), {
+					TextSize = comboBaseSize,
+				}):Play()
+			end
+		end)
+	end
+end
+
+function Hud.onBlocked()
+	popText("BLOCKED", GUARD_BLUE, 26)
+	flash(GUARD_BLUE, 0.08, 0.2)
+end
+
+function Hud.onGuardBreak()
+	flash(GOLD, 0.3, 0.5)
+	showBanner("GUARD BREAK", "HE IS OPEN", 1.4)
+end
+
+function Hud.onDodge()
+	local s = state
+	if not s then
+		return
+	end
+	local slip = newLabel(s.screen, "Slip", "SLIP", 20, GUARD_BLUE)
+	slip.AnchorPoint = Vector2.new(0.5, 0.5)
+	slip.Position = UDim2.new(0.5, 0, 0.62, 0)
+	slip.Size = UDim2.fromOffset(180, 24)
+	slip.TextXAlignment = Enum.TextXAlignment.Center
+	TweenService:Create(slip, TweenInfo.new(0.5), { TextTransparency = 1 }):Play()
+	task.delay(0.55, function()
+		if slip.Parent then
+			slip:Destroy()
+		end
+	end)
+end
+
+function Hud.setCameraMode(mode: string)
+	currentMode = mode
+	local s = state
+	if not s then
+		return
+	end
+	for _, btn in s.cameraButtons do
+		btn.TextColor3 = if btn.Name == mode then GOLD else MUTED
+	end
+end
+
+function Hud.getCameraMode(): string
+	return currentMode
+end
+
+return Hud
+]]></string>
+          </Properties>
+        </Item>
+      </Item>
+    </Item>
+  </Item>
+  <Item class="Workspace" referent="36">
+    <Properties>
+      <string name="Name">Workspace</string>
+      <bool name="FilteringEnabled">true</bool>
+      <float name="Gravity">196.2</float>
+      <bool name="NeedsPivotMigration">false</bool>
+    </Properties>
+  </Item>
+</roblox>
